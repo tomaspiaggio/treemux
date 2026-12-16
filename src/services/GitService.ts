@@ -1,24 +1,68 @@
 import { Context, Effect, Layer } from "effect"
+import { existsSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { GitError } from "../models/Errors.js"
 
-const runGit = (args: string[], cwd: string): Effect.Effect<string, GitError> =>
+// git must never prompt: treemux owns the terminal, so a credential/host-key
+// prompt would either steal keystrokes or hang forever on a background call.
+const gitEnv = (): Record<string, string | undefined> => ({
+  ...process.env,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
+})
+
+const FETCH_TIMEOUT_MS = 10_000
+
+const missingRepoError = (repoPath: string, command: string) =>
+  new GitError({
+    message: `repository not found at ${repoPath} (was it moved or deleted?)`,
+    command,
+    stderr: "",
+  })
+
+const runGit = (
+  args: string[],
+  cwd: string,
+  opts: { timeoutMs?: number } = {},
+): Effect.Effect<string, GitError> =>
   Effect.tryPromise({
     try: async () => {
+      if (!existsSync(cwd)) {
+        throw { stderr: `directory does not exist: ${cwd}`, exitCode: undefined }
+      }
       const proc = Bun.spawn(["git", ...args], {
         cwd,
+        stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        env: gitEnv(),
       })
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ])
-      if (exitCode !== 0) {
-        throw { stderr, exitCode }
+      // On timeout, kill git and stop waiting right away: helpers it spawned
+      // (ssh, upload-pack) inherit its pipes and can keep them open, so
+      // waiting for EOF would hang just like the original call.
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const timeout = opts.timeoutMs
+        ? new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              proc.kill("SIGKILL")
+              reject({ stderr: `timed out after ${opts.timeoutMs}ms`, exitCode: undefined })
+            }, opts.timeoutMs)
+          })
+        : null
+      try {
+        const done = Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ])
+        const [stdout, stderr, exitCode] = await (timeout ? Promise.race([done, timeout]) : done)
+        if (exitCode !== 0) {
+          throw { stderr, exitCode }
+        }
+        return stdout.trim()
+      } finally {
+        if (timer) clearTimeout(timer)
       }
-      return stdout.trim()
     },
     catch: (e) => {
       const err = e as { stderr?: string; exitCode?: number }
@@ -68,7 +112,10 @@ export const GitServiceLive = Layer.succeed(GitService, {
     ),
 
   fetch: (repoPath, remote = "origin") =>
-    runGit(["fetch", remote, "--quiet"], repoPath).pipe(Effect.asVoid),
+    // Bounded: an unreachable or slow remote must not hold worktree creation
+    // (and its "cloning…" placeholder) hostage. Callers treat failure as
+    // "use whatever refs we already have".
+    runGit(["fetch", remote, "--quiet"], repoPath, { timeoutMs: FETCH_TIMEOUT_MS }).pipe(Effect.asVoid),
 
   // Robust removal:
   //   1. rm -rf the directory directly (fast, can't hang waiting on git).
@@ -87,9 +134,8 @@ export const GitServiceLive = Layer.succeed(GitService, {
           stderr: String(e),
         }),
       }).pipe(Effect.catchAll(() => Effect.void))
-      yield* runGit(["worktree", "prune"], repoPath).pipe(
+      yield* runGit(["worktree", "prune"], repoPath, { timeoutMs: 5000 }).pipe(
         Effect.asVoid,
-        Effect.timeout("5 seconds"),
         Effect.catchAll(() => Effect.void),
       )
     }),
@@ -111,7 +157,11 @@ export const GitServiceLive = Layer.succeed(GitService, {
 
   // Fails with a readable message when `path` isn't inside a git repository.
   resolveRepoRoot: (path) =>
-    runGit(["rev-parse", "--show-toplevel"], path).pipe(
+    !existsSync(path) ? Effect.fail(new GitError({
+      message: `${path} does not exist`,
+      command: "git rev-parse --show-toplevel",
+      stderr: "",
+    })) : runGit(["rev-parse", "--show-toplevel"], path).pipe(
       Effect.mapError((e) => new GitError({ ...e, message: `${path} is not a git repository` })),
     ),
 
@@ -120,6 +170,11 @@ export const GitServiceLive = Layer.succeed(GitService, {
   // default branch isn't `main`, used to fail on a hardcoded `origin/main`.
   resolveBaseBranch: (repoPath) =>
     Effect.gen(function* () {
+      // Without this, every probe below fails on the missing cwd and we'd
+      // misreport a moved/deleted repo as "no commits yet".
+      if (!existsSync(repoPath)) {
+        return yield* missingRepoError(repoPath, "git rev-parse --verify HEAD")
+      }
       const originHead = yield* runGit(
         ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
         repoPath,

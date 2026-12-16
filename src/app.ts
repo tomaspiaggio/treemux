@@ -319,7 +319,16 @@ async function bootstrap(
     return ghAvailable
   }
 
+  // gh can hang (network, auth prompt, rate limiting). One call per worktree
+  // at a time, killed after GH_TIMEOUT_MS, so refreshes and the 30s poll can't
+  // pile up processes behind a stuck one.
+  const GH_TIMEOUT_MS = 15_000
+  const prInFlight = new Set<string>()
+
   const fetchPR = async (wt: WorktreeEntry) => {
+    // Clone placeholders have no directory yet.
+    if (!wt.path || cloning.has(wt.id)) return
+    if (prInFlight.has(wt.id)) return
     if (!(await checkGhAvailable())) return
     const now = Date.now()
     const last = prFetchedAt.get(wt.id) ?? 0
@@ -329,13 +338,31 @@ async function bootstrap(
       cached === null ? PR_CACHE_NULL_MS :
       PR_CACHE_FOUND_MS
     if (now - last < ttl) return
+    if (prInFlight.has(wt.id)) return
+    prInFlight.add(wt.id)
     prFetchedAt.set(wt.id, now)
+    let timer: ReturnType<typeof setTimeout> | null = null
     try {
       const proc = Bun.spawn(
         ["gh", "pr", "list", "--head", wt.branchName, "--json", "number", "--limit", "1", "--state", "all"],
-        { cwd: wt.path, stdout: "pipe", stderr: "pipe" },
+        {
+          cwd: wt.path,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+        },
       )
-      const exit = await proc.exited
+      // Race rather than await EOF: children of a killed gh can hold the pipe.
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(null) }, GH_TIMEOUT_MS)
+      })
+      const result = await Promise.race([
+        Promise.all([new Response(proc.stdout).text(), proc.exited]),
+        timedOut,
+      ])
+      if (!result) return // leave the cache as-is; the next poll retries
+      const [stdout, exit] = result
       if (exit !== 0) {
         // Not a github repo, gh not authed, or branch has no PR — record null.
         if (prNumbers.get(wt.id) !== null) {
@@ -344,7 +371,6 @@ async function bootstrap(
         }
         return
       }
-      const stdout = await new Response(proc.stdout).text()
       const arr = JSON.parse(stdout) as { number: number }[]
       const num = arr[0]?.number ?? null
       if (prNumbers.get(wt.id) !== num) {
@@ -353,6 +379,9 @@ async function bootstrap(
       }
     } catch {
       /* ignore */
+    } finally {
+      if (timer) clearTimeout(timer)
+      prInFlight.delete(wt.id)
     }
   }
 
@@ -447,10 +476,25 @@ async function bootstrap(
     markDirty()
   }
 
+  // Per-project base branch (e.g. "origin/master"), resolved via git and
+  // cached. Warmed when an agent is spawned, so it's ready by the time the
+  // agent calls get_context.
+  const baseBranches = new Map<string, string>()
+  const warmBaseBranch = (projectId: string) => {
+    if (baseBranches.has(projectId)) return
+    void Effect.runPromise(
+      worktreeSvc.baseBranchFor(projectId).pipe(
+        Effect.tap((ref) => Effect.sync(() => { baseBranches.set(projectId, ref) })),
+        Effect.catchAll(() => Effect.void),
+      ),
+    )
+  }
+
   const provideContext = (worktreeId: string): WorktreeContext | null => {
     const wt = findWorktree(worktreeId)
     if (!wt) return null
     const project = projects.find(p => p.id === wt.projectId)
+    if (project) warmBaseBranch(project.id)
     const prNum = reportedPr.get(worktreeId)?.number ?? prNumbers.get(worktreeId) ?? null
     return {
       worktreeId,
@@ -459,7 +503,7 @@ async function bootstrap(
       projectName: project?.name ?? "",
       prNumber: prNum,
       hasPR: prNum !== null,
-      baseBranch: "origin/main",
+      baseBranch: (project && baseBranches.get(project.id)) ?? "origin/main",
       branchNameIsGenerated: wt.branchNameGenerated,
       defaultCommand: project?.defaultCommand ?? "claude",
       prInstructions: project?.prInstructions,
@@ -546,10 +590,14 @@ async function bootstrap(
 
   const spawnPty = async (worktreeId: string) => {
     if (ptySvc.get(worktreeId)) return
-    const wt = worktrees.find(w => w.id === worktreeId)
+    // Not `worktrees`: that's the current *view* and may be the archived list.
+    const wt = findWorktree(worktreeId)
     if (!wt) return
     const project = projects.find(p => p.id === wt.projectId)
     if (!project) return
+    // A missing cwd makes the agent die instantly; openWorktree reports it.
+    if (!fs.existsSync(wt.path)) return
+    warmBaseBranch(project.id)
 
     // Make sure this client's MCP config is in place before we launch it.
     ensureClientConfigured(project.defaultCommand)
@@ -770,6 +818,9 @@ async function bootstrap(
       return
     }
 
+    // The user may have flipped to the archived view while the clone ran;
+    // the new worktree lives in the active list, so go back there for it.
+    if (viewMode !== "active") viewMode = "active"
     await refresh()
     selectedIndex = worktrees.findIndex(w => w.id === newId)
     if (selectedIndex < 0) selectedIndex = 0
@@ -777,9 +828,10 @@ async function bootstrap(
     // Open the newly-created worktree (hides sidebar, focuses terminal).
     try { await openWorktree(newId) } catch {}
 
-    if (project.setupScript.length > 0) {
-      const wtId = newId
-      const wtPath = worktrees.find(w => w.id === wtId)!.path
+    const created = activeWorktrees.find(w => w.id === newId)
+    if (project.setupScript.length > 0 && created) {
+      const wtId = created.id
+      const wtPath = created.path
       setupRunning.add(wtId)
       markDirty()
       // Run scripts in background; show error modal on failure.
@@ -1394,6 +1446,16 @@ async function bootstrap(
   const openWorktree = async (wtId: string) => {
     // Still-cloning placeholders have no real path/worktree yet — ignore.
     if (cloning.has(wtId)) return
+    // Directory removed behind our back: say so instead of launching an agent
+    // that exits immediately with a bare "Session ended".
+    const target = findWorktree(wtId)
+    if (target && !ptySvc.get(wtId) && !fs.existsSync(target.path)) {
+      showErrorModal(
+        `Worktree directory missing`,
+        `"${target.displayName}" no longer exists on disk:\n${target.path}\n\nArchive or delete it from the sidebar.`,
+      )
+      return
+    }
     activeWorktreeId = wtId
     setSetting(SETTING_LAST_ACTIVE, wtId)
     // Opening a worktree marks it read: clear any agent attention/notification.

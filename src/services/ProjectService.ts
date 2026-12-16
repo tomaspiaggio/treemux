@@ -1,10 +1,14 @@
 import { Context, Effect, Layer } from "effect"
 import { nanoid } from "nanoid"
+import { realpathSync } from "node:fs"
+import { homedir } from "node:os"
+import * as nodePath from "node:path"
 import { Project, type CommandType } from "../models/Config.js"
 import {
   ConfigReadError,
   ConfigWriteError,
   GitError,
+  ProjectExistsError,
   ProjectNotFoundError,
 } from "../models/Errors.js"
 import { ConfigService } from "./ConfigService.js"
@@ -20,7 +24,7 @@ export class ProjectService extends Context.Tag("ProjectService")<
       defaultCommand?: CommandType
       customCommand?: string
       prInstructions?: string
-    }) => Effect.Effect<Project, ConfigReadError | ConfigWriteError | GitError>
+    }) => Effect.Effect<Project, ConfigReadError | ConfigWriteError | GitError | ProjectExistsError>
     readonly update: (
       projectId: string,
       params: {
@@ -40,6 +44,17 @@ export class ProjectService extends Context.Tag("ProjectService")<
   }
 >() {}
 
+// Absolute, tilde-expanded form of user input. Relative paths would resolve
+// against whatever directory treemux happened to be launched from.
+const absolutize = (p: string): string => {
+  const expanded = p === "~" ? homedir() : p.startsWith("~/") ? nodePath.join(homedir(), p.slice(2)) : p
+  return nodePath.resolve(expanded)
+}
+
+const realpathOr = (p: string): string => {
+  try { return realpathSync(p) } catch { return p }
+}
+
 export const ProjectServiceLive = Layer.effect(
   ProjectService,
   Effect.gen(function* () {
@@ -50,11 +65,27 @@ export const ProjectServiceLive = Layer.effect(
       add: (params) =>
         Effect.gen(function* () {
           // Reject non-repos up front; otherwise every worktree create fails later.
-          yield* git.resolveRepoRoot(params.repoPath)
+          const abs = absolutize(params.repoPath)
+          const root = yield* git.resolveRepoRoot(abs)
+          // Store the repo root, keeping the user's spelling (e.g. a symlinked
+          // ~/code) when it already points at the root.
+          const repoPath = realpathOr(abs) === realpathOr(root) ? abs : root
+
+          const cfg = yield* config.load
+          const existing = cfg.projects.find((p) => p.name === params.name)
+          if (existing && !existing.deletedAt) {
+            return yield* new ProjectExistsError({
+              message: `A project named "${params.name}" already exists`,
+              name: params.name,
+            })
+          }
+          // Re-adding a project that was deleted while it still had open
+          // worktrees: revive the soft-deleted record (its open worktrees
+          // rejoin it) instead of tripping the UNIQUE(name) constraint.
           const project = new Project({
-            id: nanoid(),
+            id: existing?.id ?? nanoid(),
             name: params.name,
-            repoPath: params.repoPath,
+            repoPath,
             setupScript: params.setupScript ?? [],
             defaultCommand: params.defaultCommand ?? "claude",
             customCommand: params.customCommand,
@@ -62,7 +93,9 @@ export const ProjectServiceLive = Layer.effect(
           })
           yield* config.update((c) => ({
             ...c,
-            projects: [...c.projects, project],
+            projects: existing
+              ? c.projects.map((p) => (p.id === existing.id ? project : p))
+              : [...c.projects, project],
           }) as typeof c)
           return project
         }),
