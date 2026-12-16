@@ -12,7 +12,8 @@ Shared guidance for coding agents working in this repository. Codex discovers it
 bun install              # install (runs a postinstall that chmod+x's node-pty's spawn-helper)
 bun run dev              # run the TUI
 bun run typecheck        # tsc --noEmit (strict mode + noUnusedLocals/Parameters)
-bun test                 # regression tests
+bun test                 # regression tests (incl. bench/ — PTY end-to-end tests)
+bun test bench           # just the PTY bench: drives the real TUI in a pseudo-terminal
 bun run test:codex       # local Codex CLI + MCP + embedded-terminal smoke test; no model calls
 
 # Subcommands (handled before the TUI boots, by src/cli.ts):
@@ -29,6 +30,10 @@ The app stores all state under `~/.treemux/`:
 
 When debugging in a non-TTY context, `process.stdin.setRawMode` is guarded (the app will still start, just won't capture keys).
 
+## PTY test bench
+
+`bench/harness.ts` runs the real TUI inside a PTY with an isolated `HOME`/DB and stub `claude`/`codex`/`gh` on PATH, then reads the screen and cursor back through `@xterm/headless`. Use `withBench`/`launch`, `makeSandbox`, `makeRepo`, `cli` (pre-register projects), `Keys`, and `Bench` (`waitFor`, `settle`, `frame`, `find`, `cursor`, `dump`). `waitFor` only matches complete frames (DEC 2026). For UI bugs, write a failing bench test first. Ad-hoc scripts must `process.exit(0)` at the end (PTY poll timers keep the process alive). `bun bench/explore.ts <keys...>` prints a screen for quick poking.
+
 ## Architecture
 
 treemux is a Bun-only TUI that manages git worktrees, each with its own embedded PTY (Claude Code by default). The right panel shows the active worktree's terminal; the left sidebar lists worktrees grouped by project.
@@ -42,9 +47,11 @@ Why custom ANSI instead of Ink: Ink's `logUpdate` owns stdout via erase+redraw, 
 Implications when editing rendering code:
 - Width/height come from `process.stdout.columns / rows`. `termCols()` accounts for sidebar visibility.
 - The paint loop is **dirty-flag-gated**: `paint()` returns early unless `dirty === true` or there's new PTY data. Anything that changes visible state must call `markDirty()`.
-- Mouse reporting (`\x1b[?1000h` + SGR `?1006h`) is **toggled per-focus**: enabled in sidebar/modal, disabled in terminal focus so the host's native drag-to-select / Cmd+Click on URLs work without a modifier. With reporting off in alt-screen, the host terminal translates the wheel into bursts of plain arrow-key sequences. `onTerminalInput` detects those bursts (2+ arrows in one chunk OR same-direction arrows within `WHEEL_WINDOW_MS` of each other — faster than auto-repeat) and rewrites them into `setScrollOffset` calls so treemux's own panel scrolls; a single arrow with no recent prior arrow is treated as a real keypress and forwarded to the embedded PTY so option-list navigation still works. Shift+↑/↓ and Shift+PageUp/PageDown also scroll the panel offset directly.
+- Mouse reporting (`\x1b[?1000h` + SGR `?1006h`) is **always on**, including terminal focus. Without it the host turns the wheel into arrow keys in alt-screen, which are byte-identical to real arrow presses — every heuristic for telling them apart either ate held arrows or leaked scrolls into the agent's prompt history. Don't reintroduce wheel-as-arrows detection. Native text selection is Shift+drag (Ghostty and most terminals) or Option+drag (iTerm2). Wheel over the panel scrolls treemux's scrollback; clicks/wheel are forwarded to the child only if it enabled mouse tracking itself (`terminal.modes.mouseTrackingMode`); alt-screen children without mouse get arrow emulation. Arrows always go straight to the agent. Shift+↑/↓ and Shift+PageUp/PageDown also scroll the panel.
 - `?1002h` (button-motion tracking) is intentionally NOT used — it breaks native selection. We get away with click-only + wheel-only reporting.
-- Bracketed-paste mode (`?2004h`) is enabled; `onInput` strips the `\x1b[200~`/`\x1b[201~` markers so multi-line pastes arrive as plain text.
+- Bracketed-paste mode (`?2004h`) is enabled. For treemux's own inputs, `onInput` strips the markers; pastes into the agent keep them only if the agent enabled bracketed paste.
+- Outside terminal focus, `onInput` splits a read into individual keys (`splitKeys`) — fast typing delivers `"path\r"` or `"jj"` in one chunk. Terminal focus forwards raw chunks.
+- Each frame is wrapped in DEC 2026 synchronized output (`SYNC_BEGIN`/`SYNC_END`) so hosts never show a half-painted frame. `paintModal` returns the caret position — never recompute modal geometry elsewhere.
 
 ### PTY plumbing has a Bun-specific workaround
 
@@ -102,6 +109,7 @@ Codex uses the same marker with `resume --last`, scoped to the worktree cwd. `sr
 
 ### Things that look like bugs but are deliberate
 
-- `process.stdout.write(MOUSE_OFF + ...)` in cleanup only runs if `mouseModeEnabled` is true — we lazily turn mouse on per-focus, so it might never have been enabled.
+- `process.stdout.write(MOUSE_OFF + ...)` in cleanup only runs if `mouseModeEnabled` is true — mouse mode is enabled on the first paint, so it might never have been enabled.
+- Ctrl+C in terminal focus goes to the agent; only in the sidebar does it open the quit confirm. F1–F9 are ignored while a modal or inline rename is open.
 - The `Ctrl+B` handler in **terminal focus** restores a hidden sidebar AND moves focus there. In **sidebar focus** it hides the sidebar and moves focus to terminal. That asymmetry is intentional — one key handles both directions of the toggle.
 - The Ink/React deps in `package.json` are residual. Don't add new components in `src/components/` — extend `renderer.ts` instead.

@@ -12,10 +12,18 @@ export interface ReportedPr {
 const ESC = "\x1b"
 const CSI = `${ESC}[`
 
+// String.repeat that tolerates negative counts (tiny terminals would
+// otherwise throw a RangeError and kill the process mid-paint).
+const rpt = (s: string, n: number): string => (n > 0 ? s.repeat(Math.floor(n)) : "")
+
 export const ALT_SCREEN_ON = `${CSI}?1049h`
 export const ALT_SCREEN_OFF = `${CSI}?1049l`
 export const HIDE_CURSOR = `${CSI}?25l`
 export const SHOW_CURSOR = `${CSI}?25h`
+// Synchronized output (DEC 2026): the host applies the frame atomically, so a
+// frame split across PTY reads never shows half-painted (no tearing/flicker).
+export const SYNC_BEGIN = `${CSI}?2026h`
+export const SYNC_END = `${CSI}?2026l`
 export const CLEAR = `${CSI}2J`
 export const SGR_RESET = `${CSI}0m`
 export const CLEAR_RIGHT = `${CSI}0K`
@@ -64,8 +72,23 @@ export const SIDEBAR_WIDTH = 30
 
 export type ModalState =
   | { type: "none" }
-  | { type: "input"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void }
-  | { type: "textarea"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void }
+  | {
+      type: "input"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void
+      /** Caret index into `value`; undefined means end of value. */
+      cursor?: number
+      /** Tab-completion candidates shown under the input (cleared on edit). */
+      hints?: readonly string[]
+      /** Validation message shown under the input (cleared on edit). */
+      error?: string
+    }
+  | {
+      type: "textarea"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void
+      /** Ctrl+G handler (e.g. ask the agent to suggest setup commands). */
+      onSuggest?: () => void
+      /** Non-empty while a suggestion is in flight; shown next to a spinner. */
+      loading?: string
+      suggestToken?: number
+    }
   | { type: "select"; title: string; options: string[]; selectedIndex: number; onSelect: (v: string) => void; onDelete?: (idx: number) => void; deletableCount?: number }
   // `choice` opts into a Yes/No button row (arrow-selectable, Enter activates)
   // instead of the bare y/n prompt — use it when the default should be "don't".
@@ -127,7 +150,7 @@ export function paintFrame(opts: FrameOpts): string {
   const termStartCol = sidebarHidden ? 1 : SIDEBAR_WIDTH + 2
   const termCols = sidebarHidden ? cols : cols - SIDEBAR_WIDTH - 1
 
-  let out = HIDE_CURSOR
+  let out = SYNC_BEGIN + HIDE_CURSOR
 
   if (!sidebarHidden) {
     out += paintSidebar(worktrees, projects, selectedIndex, activeWorktreeId, contentHeight, focus === "sidebar", inlineEdit, prNumbers, reportedPr, attention, agentStatus, setupRunning, cloning, viewMode, archivedCount, memoryByWorktree)
@@ -151,19 +174,23 @@ export function paintFrame(opts: FrameOpts): string {
     : null
   out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, activePr !== null)
 
+  let modalCursor: { row: number; col: number } | null = null
   if (modal.type !== "none") {
-    out += paintModal(modal, availableEditors, cols, rows)
+    const painted = paintModal(modal, availableEditors, cols, rows)
+    out += painted.out
+    modalCursor = painted.cursor
   }
 
   if (inlineEdit) {
     const idx = worktrees.findIndex(w => w.id === inlineEdit.worktreeId)
-    if (idx >= 0) {
-      // Two rows per worktree, primary line is at offset idx*2.
-      const r = 3 + idx * 2
-      // prefix " N M " is 5 chars, name starts at col 6
-      const c = 6 + inlineEdit.value.length
+    const { listStart, lastListRow, startIdx } = sidebarWindow(selectedIndex, contentHeight, viewMode, archivedCount)
+    const r = listStart + (idx - startIdx) * 2
+    if (idx >= 0 && !sidebarHidden && r >= listStart && r <= lastListRow) {
+      const c = 1 + INLINE_EDIT_PREFIX + Math.min(inlineEdit.value.length, inlineEditMaxLen())
       out += moveTo(r, c) + SHOW_CURSOR
     }
+  } else if (focus === "terminal" && handle && scrollOffset === 0 && isCursorHidden(handle)) {
+    // Agent hid its cursor (e.g. a TUI drawing its own); keep ours hidden too.
   } else if (focus === "terminal" && handle && scrollOffset === 0) {
     const cy = handle.terminal.buffer.active.cursorY
     const cx = handle.terminal.buffer.active.cursorX
@@ -172,15 +199,59 @@ export function paintFrame(opts: FrameOpts): string {
     if (sr <= contentHeight && sc <= cols) {
       out += moveTo(sr, sc) + SHOW_CURSOR
     }
-  } else if (modal.type === "input") {
-    const mw = Math.min(60, cols - 4)
-    const ml = Math.floor((cols - mw) / 2)
-    const mt = Math.floor(rows / 2) - 2
-    out += moveTo(mt + 3, ml + 5 + modal.value.length) + SHOW_CURSOR
+  } else if (modalCursor) {
+    // paintModal owns the modal geometry, so it reports where the caret goes.
+    out += moveTo(modalCursor.row, modalCursor.col) + SHOW_CURSOR
   }
 
-  return out
+  return out + SYNC_END
 }
+
+/**
+ * Which slice of the worktree list the sidebar shows. Shared by the painter,
+ * mouse hit-testing and the inline-rename caret so they always agree.
+ */
+// xterm tracks DECTCEM (?25l/h) internally but doesn't expose it publicly.
+const isCursorHidden = (handle: PtyHandle): boolean =>
+  !!(handle.terminal as any)._core?.coreService?.isCursorHidden
+
+export function sidebarWindow(
+  selectedIndex: number,
+  contentHeight: number,
+  viewMode: "active" | "archived",
+  archivedCount: number,
+) {
+  const listStart = 3
+  // The bottom row is reserved for the status/legend label; keep the list
+  // from drawing under it so the last worktree isn't clipped.
+  const hasBottomLabel = (viewMode === "active" && archivedCount > 0) || viewMode === "archived"
+  const lastListRow = hasBottomLabel ? contentHeight - 1 : contentHeight
+  // Each worktree spans two rows. Derive the window start purely from
+  // selectedIndex (paint is stateless): pin the selection to the bottom edge
+  // once it scrolls past the fold, top edge otherwise.
+  const visibleCount = Math.max(1, Math.floor((lastListRow - listStart + 1) / 2))
+  const startIdx = selectedIndex >= visibleCount ? selectedIndex - visibleCount + 1 : 0
+  return { listStart, lastListRow, visibleCount, startIdx }
+}
+
+/** Worktree index under screen row `y` (1-based), or null for non-list rows. */
+export function sidebarRowToIndex(
+  y: number,
+  count: number,
+  selectedIndex: number,
+  contentHeight: number,
+  viewMode: "active" | "archived",
+  archivedCount: number,
+): number | null {
+  const { listStart, lastListRow, startIdx } = sidebarWindow(selectedIndex, contentHeight, viewMode, archivedCount)
+  if (y < listStart || y > lastListRow) return null
+  const i = Math.floor((y - listStart) / 2) + startIdx
+  return i < count ? i : null
+}
+
+/** Max visible chars of a worktree name being renamed inline (prefix " N M "). */
+const INLINE_EDIT_PREFIX = 5
+const inlineEditMaxLen = () => SIDEBAR_WIDTH - INLINE_EDIT_PREFIX - 1
 
 function paintSidebar(
   worktrees: readonly WorktreeEntry[],
@@ -207,32 +278,21 @@ function paintSidebar(
     const hint = " · 'a' back"
     out += moveTo(1, 1) + SIDEBAR_BG + ACCENT + SGR_BOLD + head + SGR_RESET
     out += SIDEBAR_BG + DIM_FG + SGR_DIM + hint + SGR_RESET
-    out += SIDEBAR_BG + " ".repeat(Math.max(0, SIDEBAR_WIDTH - head.length - hint.length)) + SGR_RESET
+    out += SIDEBAR_BG + rpt(" ", Math.max(0, SIDEBAR_WIDTH - head.length - hint.length)) + SGR_RESET
   } else {
     const brand = " treemux"
     const handle = " · @tomaspiaggio"
     out += moveTo(1, 1) + SIDEBAR_BG + HEADER_FG + SGR_BOLD + brand + SGR_RESET
     out += SIDEBAR_BG + DIM_FG + SGR_DIM + handle + SGR_RESET
-    out += SIDEBAR_BG + " ".repeat(Math.max(0, SIDEBAR_WIDTH - brand.length - handle.length)) + SGR_RESET
+    out += SIDEBAR_BG + rpt(" ", Math.max(0, SIDEBAR_WIDTH - brand.length - handle.length)) + SGR_RESET
   }
 
-  out += moveTo(2, 1) + SIDEBAR_BG + BORDER_FG + SGR_DIM + "─".repeat(SIDEBAR_WIDTH) + SGR_RESET
+  out += moveTo(2, 1) + SIDEBAR_BG + BORDER_FG + SGR_DIM + rpt("─", SIDEBAR_WIDTH) + SGR_RESET
 
-  const listStart = 3
   // Two rows per worktree: row N = primary line, row N+1 = project line.
   // After all worktrees, one row for "[+ New]".
   const spinChar = spinner()
-
-  // The bottom row is reserved for the status/legend label (see below); keep the
-  // list from drawing under it so the last worktree isn't clipped.
-  const hasBottomLabel = (viewMode === "active" && archivedCount > 0) || viewMode === "archived"
-  const lastListRow = hasBottomLabel ? height - 1 : height
-  // Scroll the list so the selected worktree stays visible. Each worktree spans
-  // two rows, so only `visibleCount` of them fit. Derive the window start purely
-  // from selectedIndex (paint is stateless): pin the selection to the bottom
-  // edge once it scrolls past the fold, top edge otherwise.
-  const visibleCount = Math.max(1, Math.floor((lastListRow - listStart + 1) / 2))
-  const startIdx = selectedIndex >= visibleCount ? selectedIndex - visibleCount + 1 : 0
+  const { listStart, lastListRow, startIdx } = sidebarWindow(selectedIndex, height, viewMode, archivedCount)
 
   for (let r = listStart; r <= lastListRow; r++) {
     const offset = r - listStart
@@ -284,25 +344,28 @@ function paintSidebar(
         const prefix = ` ${numLabel} ${marker} `
         const displayText = editing ? inlineEdit!.value : wt.displayName
         const maxNameLen = SIDEBAR_WIDTH - prefix.length - prSuffix.length - 1
-        const name = displayText.slice(0, Math.max(1, maxNameLen))
-        const pad = Math.max(0, SIDEBAR_WIDTH - prefix.length - name.length - prSuffix.length)
+        // While renaming, show the tail of the text so the caret stays visible.
+        const name = editing
+          ? displayText.slice(-inlineEditMaxLen()) || ""
+          : displayText.slice(0, Math.max(1, maxNameLen))
+        const pad = Math.max(0, SIDEBAR_WIDTH - prefix.length - name.length - (editing ? 0 : prSuffix.length))
 
         if (editing) {
           out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + prefix + SGR_RESET
-          out += SIDEBAR_BG + SGR_BOLD + ACCENT + name + " ".repeat(pad) + SGR_RESET
+          out += SIDEBAR_BG + SGR_BOLD + ACCENT + name + rpt(" ", pad) + SGR_RESET
         } else if (isSelected && focused) {
           out += moveTo(r, 1) + SELECTED_BG + SELECTED_FG + SGR_BOLD + prefix + name + SGR_RESET
           if (prSuffix) out += SELECTED_BG + ACCENT + SGR_BOLD + prSuffix + SGR_RESET
-          out += SELECTED_BG + " ".repeat(pad) + SGR_RESET
+          out += SELECTED_BG + rpt(" ", pad) + SGR_RESET
         } else if (isDone) {
-          out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + prefix + name + prSuffix + " ".repeat(pad) + SGR_RESET
+          out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + prefix + name + prSuffix + rpt(" ", pad) + SGR_RESET
         } else {
           out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + ` ${numLabel} ` + SGR_RESET
           const nameColor = hasError ? STATUS_ERROR_FG : needsAttention ? ATTENTION_FG : isActive ? ACTIVE_FG : SIDEBAR_FG
           out += SIDEBAR_BG + (needsAttention ? SGR_BOLD : "") + markerColor + marker + SGR_RESET
           out += SIDEBAR_BG + (needsAttention ? SGR_BOLD : "") + nameColor + ` ` + name + SGR_RESET
           if (prSuffix) out += SIDEBAR_BG + ACCENT + prSuffix + SGR_RESET
-          out += SIDEBAR_BG + " ".repeat(pad) + SGR_RESET
+          out += SIDEBAR_BG + rpt(" ", pad) + SGR_RESET
         }
       } else {
         // Secondary line: indented project name in dim, with memory on the right
@@ -315,16 +378,16 @@ function paintSidebar(
         const shown = projectName.slice(0, Math.max(0, maxProjLen))
         const pad = Math.max(0, SIDEBAR_WIDTH - indent.length - shown.length - memSuffix.length)
         if (isSelected && focused) {
-          out += moveTo(r, 1) + SELECTED_BG + SELECTED_FG + SGR_DIM + indent + shown + " ".repeat(pad) + memSuffix + SGR_RESET
+          out += moveTo(r, 1) + SELECTED_BG + SELECTED_FG + SGR_DIM + indent + shown + rpt(" ", pad) + memSuffix + SGR_RESET
         } else {
-          out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + indent + shown + " ".repeat(pad) + memSuffix + SGR_RESET
+          out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + indent + shown + rpt(" ", pad) + memSuffix + SGR_RESET
         }
       }
     } else if (i === worktrees.length && isPrimary && viewMode === "active") {
       const label = " [+ New]"
-      out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + label + " ".repeat(Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
+      out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + label + rpt(" ", Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
     } else {
-      out += moveTo(r, 1) + SIDEBAR_BG + " ".repeat(SIDEBAR_WIDTH) + SGR_RESET
+      out += moveTo(r, 1) + SIDEBAR_BG + rpt(" ", SIDEBAR_WIDTH) + SGR_RESET
     }
   }
 
@@ -333,11 +396,11 @@ function paintSidebar(
   if (viewMode === "active" && archivedCount > 0) {
     const label = ` archived (${archivedCount}) · 'a'`
     const r = height
-    out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + label + " ".repeat(Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
+    out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + label + rpt(" ", Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
   } else if (viewMode === "archived") {
     const label = " u restore · D delete"
     const r = height
-    out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + label + " ".repeat(Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
+    out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + label + rpt(" ", Math.max(0, SIDEBAR_WIDTH - label.length)) + SGR_RESET
   }
 
   return out
@@ -378,14 +441,14 @@ function paintTerminal(
     out += moveTo(startRow + row, startCol) + SGR_RESET
 
     if (row >= termRowMax) {
-      out += " ".repeat(termCols)
+      out += rpt(" ", termCols)
       continue
     }
 
     const bufRow = startBufRow + row
     const line = buffer.getLine(bufRow)
     if (!line) {
-      out += " ".repeat(termCols)
+      out += rpt(" ", termCols)
       continue
     }
 
@@ -427,7 +490,7 @@ function paintTerminal(
     }
 
     if (outCol < termCols) {
-      out += SGR_RESET + " ".repeat(termCols - outCol)
+      out += SGR_RESET + rpt(" ", termCols - outCol)
     } else {
       out += SGR_RESET
     }
@@ -482,7 +545,7 @@ function paintPlaceholder(
 ): string {
   let out = ""
   for (let r = 0; r < termRows; r++) {
-    out += moveTo(startRow + r, startCol) + " ".repeat(termCols)
+    out += moveTo(startRow + r, startCol) + rpt(" ", termCols)
   }
 
   const cy = startRow + Math.floor(termRows / 2) - 1
@@ -526,7 +589,7 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
   if (toast) {
     // Toast takes over the detail bar in the accent color
     const msg = ` ${toast}`
-    out += ACCENT + SGR_BOLD + (msg.length < cols ? msg + " ".repeat(cols - msg.length) : msg.slice(0, cols))
+    out += ACCENT + SGR_BOLD + (msg.length < cols ? msg + rpt(" ", cols - msg.length) : msg.slice(0, cols))
     out += SGR_RESET
     return out
   }
@@ -534,7 +597,7 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
   out += BAR_FG
   if (!wt) {
     const msg = " No worktree selected"
-    out += msg + " ".repeat(Math.max(0, cols - msg.length))
+    out += msg + rpt(" ", Math.max(0, cols - msg.length))
   } else {
     let c = ` ${wt.displayName}`
     c += `  │  Branch: ${wt.branchName}`
@@ -551,7 +614,7 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
       }
     }
     if (scrollOffset > 0) c += `  │  SCROLL -${scrollOffset}`
-    out += c.length < cols ? c + " ".repeat(cols - c.length) : c.slice(0, cols)
+    out += c.length < cols ? c + rpt(" ", cols - c.length) : c.slice(0, cols)
   }
 
   out += SGR_RESET
@@ -559,7 +622,7 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
 }
 
 function paintStatusBar(focus: string, row: number, cols: number, viewMode: "active" | "archived", memoryTotal: number, memorySelf: number, hasPr: boolean): string {
-  let out = moveTo(row, 1) + BAR_BG + BAR_FG + " "
+  let out = ""
 
   if (focus === "sidebar" && viewMode === "archived") {
     out += shortcut("a/Esc", "back to active") + shortcut("u", "restore")
@@ -569,40 +632,60 @@ function paintStatusBar(focus: string, row: number, cols: number, viewMode: "act
     out += shortcut("r", "rename") + shortcut("y", "yank path") + shortcut("d", "archive")
     out += shortcut("z", "sleep") + shortcut("a", "archived") + shortcut("s/S", "settings") + shortcut("q", "quit")
   } else if (focus === "terminal") {
-    out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR")
+    out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR") + shortcut("Shift+drag", "select")
     if (hasPr) out += shortcut("Ctrl+P", "open PR")
   }
-
-  out += CLEAR_RIGHT + SGR_RESET
 
   // Right-aligned total memory readout when sidebar is hidden (terminal focus).
   // The total covers every worktree session plus treemux itself; the tui's own
   // share is called out separately so a leak in it is attributable.
-  if (memoryTotal > 0) {
-    const self = memorySelf >= 1024 * 1024 ? ` (tui ${formatMem(memorySelf)})` : ""
-    const memStr = `total mem ${formatMem(memoryTotal)}${self} `
-    const col = Math.max(1, cols - memStr.length + 1)
-    out += moveTo(row, col) + BAR_BG + ACCENT + SGR_BOLD + memStr + SGR_RESET
+  const self = memorySelf >= 1024 * 1024 ? ` (tui ${formatMem(memorySelf)})` : ""
+  const memStr = memoryTotal > 0 ? `total mem ${formatMem(memoryTotal)}${self} ` : ""
+  // Never write into the last column: on the bottom row that can wrap and
+  // scroll the whole screen. Shortcuts are clipped (whole entries) to fit.
+  const room = cols - 1 - 1 - (memStr ? memStr.length + 1 : 0)
+  const shortcuts = out.split(SHORTCUT_SEP).filter(Boolean)
+  let bar = ""
+  for (const sc of shortcuts) {
+    if (visibleLength(bar + sc) > room) break
+    bar += sc
   }
-  return out
+  let line = moveTo(row, 1) + BAR_BG + BAR_FG + " " + bar + CLEAR_RIGHT + SGR_RESET
+  if (memStr && memStr.length < cols - 1) {
+    line += moveTo(row, cols - memStr.length) + BAR_BG + ACCENT + SGR_BOLD + memStr + SGR_RESET
+  }
+  return line
 }
+
+const SHORTCUT_SEP = "\u0000"
+const visibleLength = (s: string): number => s.replace(/\x1b\[[0-9;]*m/g, "").length
 
 function shortcut(key: string, label: string): string {
-  return `${ACCENT}${SGR_BOLD}${key}${SGR_RESET}${BAR_BG}${BAR_FG} ${label}  `
+  return `${ACCENT}${SGR_BOLD}${key}${SGR_RESET}${BAR_BG}${BAR_FG} ${label}  ${SHORTCUT_SEP}`
 }
 
-function paintModal(modal: ModalState, editors: EditorOption[], screenCols: number, rows: number): string {
-  if (modal.type === "none") return ""
+// Max Tab-completion candidates listed under an input before "+N more".
+const MAX_HINTS = 8
+
+function paintModal(
+  modal: ModalState,
+  editors: EditorOption[],
+  screenCols: number,
+  rows: number,
+): { out: string; cursor: { row: number; col: number } | null } {
+  if (modal.type === "none") return { out: "", cursor: null }
 
   // Dynamic width — grow to fit content, up to terminal width.
   let mw: number
   if (modal.type === "textarea") {
     const valueLines = (modal.value || modal.placeholder || "").split("\n")
-    const longest = Math.max(modal.title.length, ...valueLines.map(l => l.length), 40)
+    const footer = 42 + (modal.onSuggest ? 17 : 0) // "Ctrl+D save · … · Ctrl+G ask agent"
+    const longest = Math.max(modal.title.length, ...valueLines.map(l => l.length), (modal.loading?.length ?? 0) + 2, footer, 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else if (modal.type === "input") {
-    const contentLen = Math.max(modal.value.length, modal.placeholder.length)
-    const longest = Math.max(modal.title.length, contentLen, 40)
+    const contentLen = Math.max(modal.value.length, modal.placeholder.length) + 2
+    const hintLen = Math.max(0, ...(modal.hints ?? []).map(h => h.length + 2), modal.error?.length ?? 0)
+    const longest = Math.max(modal.title.length, contentLen, hintLen, 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else if (modal.type === "error") {
     const msgLines = modal.message.split("\n")
@@ -611,9 +694,13 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
   } else if (modal.type === "confirm") {
     const longest = Math.max(modal.title.length, modal.message.length, 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
+  } else if (modal.type === "select") {
+    const longest = Math.max(modal.title.length, ...modal.options.map(o => o.length + 2), 40)
+    mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else {
     mw = Math.min(60, screenCols - 4)
   }
+  mw = Math.max(6, mw)
 
   // Word-wrap helper: wraps plain text to fit a given column width without
   // breaking words (unless a word is itself longer than the width).
@@ -642,15 +729,32 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
 
   let title = ""
   let lines: string[] = []
+  // Caret position relative to the content area: line index + visible column.
+  let caret: { line: number; col: number } | null = null
 
   switch (modal.type) {
-    case "input":
+    case "input": {
       title = modal.title
+      // Inner width minus the "> " prompt. Long values scroll horizontally so
+      // the caret stays visible instead of the text spilling past the border.
+      const avail = Math.max(1, mw - 4 - 2 - 1)
+      const cur = Math.min(modal.cursor ?? modal.value.length, modal.value.length)
+      const start = Math.max(0, cur - avail)
+      const visible = modal.value.slice(start, start + avail)
       lines = [
-        ACCENT + "> " + SGR_RESET + MODAL_BG + modal.value +
+        ACCENT + "> " + SGR_RESET + MODAL_BG + visible +
         (!modal.value && modal.placeholder ? DIM_FG + modal.placeholder + SGR_RESET + MODAL_BG : "")
       ]
+      caret = { line: 0, col: 2 + Bun.stringWidth(modal.value.slice(start, cur)) }
+      if (modal.error) lines.push(STATUS_ERROR_FG + modal.error + SGR_RESET + MODAL_BG)
+      const hints = modal.hints ?? []
+      if (hints.length > 0) {
+        lines.push("")
+        for (const h of hints.slice(0, MAX_HINTS)) lines.push(DIM_FG + "  " + h + SGR_RESET + MODAL_BG)
+        if (hints.length > MAX_HINTS) lines.push(DIM_FG + `  +${hints.length - MAX_HINTS} more` + SGR_RESET + MODAL_BG)
+      }
       break
+    }
     case "textarea": {
       title = modal.title
       const valueLines = modal.value === "" ? [""] : modal.value.split("\n")
@@ -660,9 +764,12 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
       } else {
         lines = valueLines.map(l => l === "" ? " " : l)
       }
+      caret = { line: valueLines.length - 1, col: modal.value === "" ? 0 : valueLines[valueLines.length - 1]!.length }
       // Footer hint
       lines.push("")
-      lines.push(DIM_FG + "Ctrl+D save · Esc cancel · Enter new line" + SGR_RESET + MODAL_BG)
+      if (modal.loading) lines.push(ACCENT + spinner() + " " + modal.loading + SGR_RESET + MODAL_BG)
+      lines.push(DIM_FG + "Ctrl+D save · Esc cancel · Enter new line" +
+        (modal.onSuggest ? " · Ctrl+G ask agent" : "") + SGR_RESET + MODAL_BG)
       break
     }
     case "select":
@@ -710,32 +817,75 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
       break
   }
 
+  // Fit the body on screen (border, title, spacer, border = 4 rows). Footer
+  // lines (key hints) always stay; the rest scrolls to keep the selection or
+  // caret visible.
+  const footerCount =
+    modal.type === "select" ? (modal.onDelete ? 2 : 0)
+    : modal.type === "textarea" ? (modal.loading ? 3 : 2)
+    : modal.type === "error" ? 2
+    : modal.type === "confirm" && modal.choice ? 4
+    : 0
+  const focusLine =
+    modal.type === "select" ? modal.selectedIndex
+    : modal.type === "editor-picker" ? modal.selectedIndex
+    : caret?.line ?? 0
+  const maxBody = Math.max(1, rows - 4 - footerCount)
+  const body = lines.slice(0, lines.length - footerCount)
+  if (body.length > maxBody) {
+    const start = Math.min(Math.max(0, focusLine - maxBody + 1), body.length - maxBody)
+    lines = [...body.slice(start, start + maxBody), ...lines.slice(lines.length - footerCount)]
+    if (caret) caret = { ...caret, line: caret.line - start }
+  }
+
   const mh = lines.length + 4
   const mt = Math.max(1, Math.floor((rows - mh) / 2))
   let out = ""
 
-  out += moveTo(mt, ml) + MODAL_BORDER_FG + "╭" + "─".repeat(mw - 2) + "╮" + SGR_RESET
+  out += moveTo(mt, ml) + MODAL_BORDER_FG + "╭" + rpt("─", mw - 2) + "╮" + SGR_RESET
 
   out += moveTo(mt + 1, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + " "
+  title = title.slice(0, Math.max(0, mw - 4))
   out += SGR_BOLD + ACCENT + title + SGR_RESET + MODAL_BG
   const tp = Math.max(0, mw - 4 - title.length)
-  out += " ".repeat(tp) + " " + SGR_RESET + MODAL_BORDER_FG + "│" + SGR_RESET
+  out += rpt(" ", tp) + " " + SGR_RESET + MODAL_BORDER_FG + "│" + SGR_RESET
 
-  out += moveTo(mt + 2, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + " ".repeat(mw - 2) + SGR_RESET + MODAL_BORDER_FG + "│" + SGR_RESET
+  out += moveTo(mt + 2, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + rpt(" ", mw - 2) + SGR_RESET + MODAL_BORDER_FG + "│" + SGR_RESET
 
   // Visible length ignoring SGR escape sequences, so we can pad each line's
   // background to the full modal width (otherwise the unfilled gap shows the
   // terminal content underneath and the modal looks transparent/unreadable).
-  const visibleLen = (s: string): number => s.replace(/\x1b\[[0-9;]*m/g, "").length
+  const visibleLen = (s: string): number => Bun.stringWidth(s.replace(/\x1b\[[0-9;]*m/g, ""))
+  // Clip to `width` visible chars, keeping SGR sequences intact, so long
+  // lines never overrun the right border on narrow terminals.
+  const clip = (s: string, width: number): string => {
+    if (visibleLen(s) <= width) return s
+    let out = ""
+    let n = 0
+    for (const part of s.split(/(\x1b\[[0-9;]*m)/)) {
+      if (part.startsWith("\x1b[")) { out += part; continue }
+      for (const ch of part) {
+        const w = Bun.stringWidth(ch)
+        if (n + w > width) return out
+        out += ch
+        n += w
+      }
+    }
+    return out
+  }
   for (let i = 0; i < lines.length; i++) {
     const lr = mt + 3 + i
-    const content = lines[i]!
+    const content = clip(lines[i]!, Math.max(0, mw - 4))
     const pad = Math.max(0, mw - 4 - visibleLen(content))
-    out += moveTo(lr, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + "  " + content + MODAL_BG + " ".repeat(pad)
+    out += moveTo(lr, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + "  " + content + MODAL_BG + rpt(" ", pad)
     out += SGR_RESET + moveTo(lr, ml + mw - 1) + MODAL_BORDER_FG + "│" + SGR_RESET
   }
 
-  out += moveTo(mt + mh - 1, ml) + MODAL_BORDER_FG + "╰" + "─".repeat(mw - 2) + "╯" + SGR_RESET
+  out += moveTo(mt + mh - 1, ml) + MODAL_BORDER_FG + "╰" + rpt("─", mw - 2) + "╯" + SGR_RESET
 
-  return out
+  // Content starts after "│" + two spaces of padding.
+  const cursor = caret
+    ? { row: mt + 3 + caret.line, col: Math.min(ml + 3 + caret.col, ml + mw - 2) }
+    : null
+  return { out, cursor }
 }

@@ -41,3 +41,8 @@ export class SetupScriptError extends Data.TaggedError("SetupScriptError")<{
 export class ProjectNotFoundError extends Data.TaggedError("ProjectNotFoundError")<{
   readonly projectId: string
 }> {}
+
+export class ProjectExistsError extends Data.TaggedError("ProjectExistsError")<{
+  readonly message: string
+  readonly name: string
+}> {}

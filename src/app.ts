@@ -23,6 +23,7 @@ import { detectEditors, openEditor, type EditorOption } from "./utils/editors.js
 import { processStartedAt, sampleMemory, type ClosedSession, type WorktreeRoots } from "./utils/memory.js"
 import type { Project, CommandType } from "./models/Config.js"
 import { WorktreeEntry } from "./models/Config.js"
+import { suggestSetup } from "./utils/setupSuggest.js"
 import {
   paintFrame,
   ALT_SCREEN_ON,
@@ -34,6 +35,7 @@ import {
   BPASTE_ON,
   BPASTE_OFF,
   SIDEBAR_WIDTH,
+  sidebarRowToIndex,
   scrollOffsetOf,
   type ModalState,
 } from "./renderer.js"
@@ -73,21 +75,27 @@ async function bootstrap(
   const SETTING_LAST_ACTIVE = "last_active_worktree_id"
 
   const expandTilde = (input: string): string =>
-    input.startsWith("~/") ? path.join(homedir(), input.slice(2)) : input
+    input === "~" ? homedir() : input.startsWith("~/") ? path.join(homedir(), input.slice(2)) : input
 
   // Filesystem tab-completion: completes the common prefix of matching
   // entries in the indicated directory. Appends "/" when the unique match
   // is a directory so users can keep tabbing deeper.
-  const completePath = (input: string): string => {
-    if (!input) return input
+  const completePath = (input: string): { value: string; candidates: string[] } => {
+    const none = { value: input, candidates: [] as string[] }
+    if (!input) return none
+    // Bare "~" completes to the home directory itself.
+    if (input === "~") return { value: "~/", candidates: [] }
     const lookup = expandTilde(input)
     const endsWithSlash = lookup.endsWith("/")
     const dir = endsWithSlash ? lookup : path.dirname(lookup)
     const prefix = endsWithSlash ? "" : path.basename(lookup)
     const head = endsWithSlash ? input : input.slice(0, input.length - prefix.length)
     try {
-      const entries = fs.readdirSync(dir).filter(e => e.startsWith(prefix))
-      if (entries.length === 0) return input
+      // Hide dotfiles unless the user started typing one.
+      const entries = fs.readdirSync(dir)
+        .filter(e => e.startsWith(prefix) && (prefix.startsWith(".") || !e.startsWith(".")))
+        .sort()
+      if (entries.length === 0) return none
       let common = entries[0]!
       for (const e of entries.slice(1)) {
         let i = 0
@@ -102,9 +110,13 @@ async function bootstrap(
           }
         } catch {}
       }
-      return completed
+      const isDir = (e: string) => {
+        try { return fs.statSync(path.join(dir, e)).isDirectory() } catch { return false }
+      }
+      const candidates = entries.length > 1 ? entries.map(e => isDir(e) ? e + "/" : e) : []
+      return { value: completed, candidates }
     } catch {
-      return input
+      return none
     }
   }
 
@@ -145,7 +157,18 @@ async function bootstrap(
   const killProcess = (pid: number) => {
     try { process.kill(pid, "SIGTERM") } catch {}
   }
+  // TREEMUX_DEBUG_KEYS=/path/to/log records every raw input chunk.
+  const DEBUG_KEYS = process.env.TREEMUX_DEBUG_KEYS
   let focus: "sidebar" | "terminal" | "modal" = "sidebar"
+  // Where focus returns when a modal is dismissed (Esc / error ack).
+  let focusBeforeModal: "sidebar" | "terminal" = "sidebar"
+  const enterModal = () => {
+    if (focus !== "modal") focusBeforeModal = focus
+    focus = "modal"
+  }
+  const restoreFocus = () => {
+    focus = focusBeforeModal === "terminal" && activeHandle() ? "terminal" : "sidebar"
+  }
   let selectedIndex = 0
   let activeWorktreeId: string | null = null
   let modal: ModalState = { type: "none" }
@@ -158,12 +181,11 @@ async function bootstrap(
   let running = true
   let dirty = true
   let inlineEdit: { worktreeId: string; value: string } | null = null
-  let lastSidebarClick: { y: number; time: number } | null = null
+  let lastSidebarClick: { id: string; time: number } | null = null
+  let pendingClickOpen: ReturnType<typeof setTimeout> | null = null
+  const DOUBLE_CLICK_MS = 300
   let sidebarHidden = false
   let ptyPasting = false
-  // Wheel-as-arrows detector: see onTerminalInput for the rationale.
-  let pendingArrow: { dir: "up" | "down"; str: string; timer: ReturnType<typeof setTimeout> } | null = null
-  const WHEEL_WINDOW_MS = 150
   // PR detection (via `gh pr list`). null = checked, no PR; undefined = not checked yet.
   const prNumbers = new Map<string, number | null>()
   const prFetchedAt = new Map<string, number>()
@@ -219,7 +241,7 @@ async function bootstrap(
   }
 
   const showErrorModal = (title: string, message: string) => {
-    focus = "modal"
+    enterModal()
     modal = { type: "error", title, message }
     markDirty()
   }
@@ -313,7 +335,16 @@ async function bootstrap(
     return ghAvailable
   }
 
+  // gh can hang (network, auth prompt, rate limiting). One call per worktree
+  // at a time, killed after GH_TIMEOUT_MS, so refreshes and the 30s poll can't
+  // pile up processes behind a stuck one.
+  const GH_TIMEOUT_MS = 15_000
+  const prInFlight = new Set<string>()
+
   const fetchPR = async (wt: WorktreeEntry) => {
+    // Clone placeholders have no directory yet.
+    if (!wt.path || cloning.has(wt.id)) return
+    if (prInFlight.has(wt.id)) return
     if (!(await checkGhAvailable())) return
     const now = Date.now()
     const last = prFetchedAt.get(wt.id) ?? 0
@@ -323,13 +354,31 @@ async function bootstrap(
       cached === null ? PR_CACHE_NULL_MS :
       PR_CACHE_FOUND_MS
     if (now - last < ttl) return
+    if (prInFlight.has(wt.id)) return
+    prInFlight.add(wt.id)
     prFetchedAt.set(wt.id, now)
+    let timer: ReturnType<typeof setTimeout> | null = null
     try {
       const proc = Bun.spawn(
         ["gh", "pr", "list", "--head", wt.branchName, "--json", "number", "--limit", "1", "--state", "all"],
-        { cwd: wt.path, stdout: "pipe", stderr: "pipe" },
+        {
+          cwd: wt.path,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+        },
       )
-      const exit = await proc.exited
+      // Race rather than await EOF: children of a killed gh can hold the pipe.
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(null) }, GH_TIMEOUT_MS)
+      })
+      const result = await Promise.race([
+        Promise.all([new Response(proc.stdout).text(), proc.exited]),
+        timedOut,
+      ])
+      if (!result) return // leave the cache as-is; the next poll retries
+      const [stdout, exit] = result
       if (exit !== 0) {
         // Not a github repo, gh not authed, or branch has no PR — record null.
         if (prNumbers.get(wt.id) !== null) {
@@ -338,7 +387,6 @@ async function bootstrap(
         }
         return
       }
-      const stdout = await new Response(proc.stdout).text()
       const arr = JSON.parse(stdout) as { number: number }[]
       const num = arr[0]?.number ?? null
       if (prNumbers.get(wt.id) !== num) {
@@ -347,6 +395,9 @@ async function bootstrap(
       }
     } catch {
       /* ignore */
+    } finally {
+      if (timer) clearTimeout(timer)
+      prInFlight.delete(wt.id)
     }
   }
 
@@ -441,10 +492,25 @@ async function bootstrap(
     markDirty()
   }
 
+  // Per-project base branch (e.g. "origin/master"), resolved via git and
+  // cached. Warmed when an agent is spawned, so it's ready by the time the
+  // agent calls get_context.
+  const baseBranches = new Map<string, string>()
+  const warmBaseBranch = (projectId: string) => {
+    if (baseBranches.has(projectId)) return
+    void Effect.runPromise(
+      worktreeSvc.baseBranchFor(projectId).pipe(
+        Effect.tap((ref) => Effect.sync(() => { baseBranches.set(projectId, ref) })),
+        Effect.catchAll(() => Effect.void),
+      ),
+    )
+  }
+
   const provideContext = (worktreeId: string): WorktreeContext | null => {
     const wt = findWorktree(worktreeId)
     if (!wt) return null
     const project = projects.find(p => p.id === wt.projectId)
+    if (project) warmBaseBranch(project.id)
     const prNum = reportedPr.get(worktreeId)?.number ?? prNumbers.get(worktreeId) ?? null
     return {
       worktreeId,
@@ -453,7 +519,7 @@ async function bootstrap(
       projectName: project?.name ?? "",
       prNumber: prNum,
       hasPR: prNum !== null,
-      baseBranch: "origin/main",
+      baseBranch: (project && baseBranches.get(project.id)) ?? "origin/main",
       branchNameIsGenerated: wt.branchNameGenerated,
       defaultCommand: project?.defaultCommand ?? "claude",
       prInstructions: project?.prInstructions,
@@ -513,7 +579,7 @@ async function bootstrap(
       case "claude": {
         // --continue picks up the most recent conversation in the worktree
         // directory. Skip on first spawn (no session exists yet).
-        const args = ["--dangerously-skip-permissions"]
+        const args = ["--permission-mode", "auto"]
         if (resumed) args.push("--continue")
         // Tell Claude about the treemux MCP tools and when to use them.
         // --append-system-prompt applies per-invocation, so pass it every time.
@@ -540,10 +606,14 @@ async function bootstrap(
 
   const spawnPty = async (worktreeId: string) => {
     if (ptySvc.get(worktreeId)) return
-    const wt = worktrees.find(w => w.id === worktreeId)
+    // Not `worktrees`: that's the current *view* and may be the archived list.
+    const wt = findWorktree(worktreeId)
     if (!wt) return
     const project = projects.find(p => p.id === wt.projectId)
     if (!project) return
+    // A missing cwd makes the agent die instantly; openWorktree reports it.
+    if (!fs.existsSync(wt.path)) return
+    warmBaseBranch(project.id)
 
     // Make sure this client's MCP config is in place before we launch it.
     ensureClientConfigured(project.defaultCommand)
@@ -621,12 +691,12 @@ async function bootstrap(
 
   let mouseModeEnabled = false
   const syncMouseMode = () => {
-    // Mouse reporting is OFF in terminal focus so the host terminal's native
-    // drag-to-select / Cmd+Click on URLs work without a modifier. The host
-    // converts the wheel into arrow-key sequences (alt-screen fallback); we
-    // detect wheel bursts in onTerminalInput and translate them to PgUp/PgDn
-    // so the embedded app (Claude) scrolls its own scrollback.
-    const shouldEnable = focus !== "terminal" || modal.type !== "none"
+    // Mouse reporting stays ON in every focus. With it off, the host turns the
+    // wheel into arrow keys in alt-screen, which are indistinguishable from
+    // real arrow presses: scrolling leaked into the agent's prompt history and
+    // held arrows got eaten as scroll. Native selection is Shift+drag
+    // (Ghostty/most terminals) or Option+drag (iTerm2).
+    const shouldEnable = true
     if (shouldEnable && !mouseModeEnabled) {
       process.stdout.write(MOUSE_ON)
       mouseModeEnabled = true
@@ -642,6 +712,7 @@ async function bootstrap(
     if (h && h.dirtyLines.size > 0) dirty = true
     // Keep painting while any setup script or clone is running so its spinner animates.
     if (setupRunning.size > 0 || cloning.size > 0) dirty = true
+    if (modal.type === "textarea" && modal.loading) dirty = true
     if (!dirty) return
     dirty = false
 
@@ -699,7 +770,7 @@ async function bootstrap(
   // to No; Esc/n/Enter all back out.
   const confirmQuit = () => {
     const prevFocus = focus
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Quit treemux",
@@ -763,6 +834,9 @@ async function bootstrap(
       return
     }
 
+    // The user may have flipped to the archived view while the clone ran;
+    // the new worktree lives in the active list, so go back there for it.
+    if (viewMode !== "active") viewMode = "active"
     await refresh()
     selectedIndex = worktrees.findIndex(w => w.id === newId)
     if (selectedIndex < 0) selectedIndex = 0
@@ -770,9 +844,10 @@ async function bootstrap(
     // Open the newly-created worktree (hides sidebar, focuses terminal).
     try { await openWorktree(newId) } catch {}
 
-    if (project.setupScript.length > 0) {
-      const wtId = newId
-      const wtPath = worktrees.find(w => w.id === wtId)!.path
+    const created = activeWorktrees.find(w => w.id === newId)
+    if (project.setupScript.length > 0 && created) {
+      const wtId = created.id
+      const wtPath = created.path
       setupRunning.add(wtId)
       markDirty()
       // Run scripts in background; show error modal on failure.
@@ -793,14 +868,19 @@ async function bootstrap(
   }
 
   const startOnboarding = () => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "input",
       title: "Local path to git repo on your machine (Tab to complete, ~ supported)",
       placeholder: "/Users/you/code/myrepo",
       value: "",
       onSubmit: (rawPath) => {
-        const repoPath = expandTilde(rawPath)
+        const fail = (error: string) => { if (modal.type === "input") modal = { ...modal, error } }
+        if (!rawPath) return fail("Enter the path to a git repository")
+        const repoPath = path.resolve(expandTilde(rawPath))
+        if (!fs.existsSync(repoPath)) return fail(`No such directory: ${repoPath}`)
+        const git = Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], { cwd: repoPath, stderr: "pipe" })
+        if (git.exitCode !== 0) return fail("Not a git repository (run git init and make a commit first)")
         const defaultName = path.basename(repoPath)
         const defaultCmd = getGlobalDefaultCommand()
         const defaultSetupScripts = getGlobalSetupScripts()
@@ -811,6 +891,11 @@ async function bootstrap(
           value: defaultName,
           onSubmit: (name) => {
             const finalName = name || defaultName
+            if (!finalName) { if (modal.type === "input") modal = { ...modal, error: "Enter a project name" }; return }
+            if (projects.some(p => p.name === finalName && !p.deletedAt)) {
+              if (modal.type === "input") modal = { ...modal, error: `A project named "${finalName}" already exists` }
+              return
+            }
             const cmdOptions: CommandType[] = ["claude", "codex", "opencode", "custom"]
             modal = {
               type: "select",
@@ -823,6 +908,7 @@ async function bootstrap(
                   title: "Setup scripts (one per line)",
                   placeholder: defaultSetupScripts.join("\n") || "pnpm i\ncp .env .env.local",
                   value: defaultSetupScripts.join("\n"),
+                  onSuggest: () => startSetupSuggest(repoPath, command as CommandType),
                   onSubmit: (setup) => {
                     modal = { type: "none" }
                     focus = "sidebar"
@@ -848,6 +934,7 @@ async function bootstrap(
                     })
                   },
                 }
+                if (defaultSetupScripts.length === 0) startSetupSuggest(repoPath, command as CommandType)
               },
             }
           },
@@ -866,7 +953,7 @@ async function bootstrap(
       startOnboarding()
       return
     }
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: "Select project (or add new)",
@@ -894,7 +981,7 @@ async function bootstrap(
         if (archivedCount > 0) parts.push(`${archivedCount} archived worktree${archivedCount === 1 ? "" : "s"} will be deleted`)
         if (activeCount > 0) parts.push(`${activeCount} open worktree${activeCount === 1 ? "" : "s"} will keep running`)
         const suffix = parts.length > 0 ? ` (${parts.join("; ")})` : ""
-        focus = "modal"
+        enterModal()
         modal = {
           type: "confirm",
           title: "Delete project",
@@ -936,7 +1023,7 @@ async function bootstrap(
       showToast("Already sleeping")
       return
     }
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Sleep worktree",
@@ -960,7 +1047,7 @@ async function bootstrap(
   const handleArchive = () => {
     const wt = worktrees[selectedIndex]
     if (!wt) return
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Archive worktree",
@@ -988,7 +1075,7 @@ async function bootstrap(
   const handleEditorPicker = () => {
     const wt = worktrees[selectedIndex]
     if (!wt || availableEditors.length === 0) return
-    focus = "modal"
+    enterModal()
     modal = { type: "editor-picker", worktreeId: wt.id, selectedIndex: 0 }
   }
 
@@ -1031,7 +1118,7 @@ async function bootstrap(
   ) => {
     const options: CommandType[] = ["claude", "codex", "opencode", "custom"]
     const startIdx = Math.max(0, options.indexOf(current))
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title,
@@ -1046,17 +1133,57 @@ async function bootstrap(
     }
   }
 
+  // Setup-script suggestions (Ctrl+G in the setup textarea, or automatically
+  // when it opens empty). The agent runs headless; its result only replaces
+  // the text if the user hasn't edited it in the meantime.
+  let suggestAbort: AbortController | null = null
+  let suggestSeq = 0
+  const cancelSetupSuggest = () => {
+    suggestAbort?.abort()
+    suggestAbort = null
+  }
+  const startSetupSuggest = (repoPath: string, command: CommandType) => {
+    if (modal.type !== "textarea") return
+    cancelSetupSuggest()
+    const ac = new AbortController()
+    suggestAbort = ac
+    const token = ++suggestSeq
+    const before = modal.value
+    const agentName = command === "claude" || command === "codex" ? command : null
+    modal = {
+      ...modal,
+      suggestToken: token,
+      loading: agentName ? `Asking ${agentName} for setup commands…` : "Detecting setup commands…",
+    }
+    markDirty()
+    suggestSetup(repoPath, command, ac.signal).then(({ commands, source }) => {
+      if (ac.signal.aborted || modal.type !== "textarea" || modal.suggestToken !== token) return
+      if (suggestAbort === ac) suggestAbort = null
+      if (modal.value !== before) {
+        modal = { ...modal, loading: undefined }
+        showToast("Kept your edits (ignored suggestion)")
+      } else {
+        modal = { ...modal, loading: undefined, value: commands.length > 0 ? commands.join("\n") : before }
+        if (commands.length === 0) showToast("No setup commands suggested")
+        else if (source === "heuristic" && agentName) showToast(`${agentName} unavailable; used lockfile detection`)
+      }
+      markDirty()
+    })
+  }
+
   const editSetupModal = (
     title: string,
     current: readonly string[],
     onSubmit: (scripts: string[]) => void,
+    project?: { repoPath: string; defaultCommand: CommandType },
   ) => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "textarea",
       title,
       placeholder: "pnpm i\ncp .env .env.local",
       value: current.join("\n"),
+      onSuggest: project ? () => startSetupSuggest(project.repoPath, project.defaultCommand) : undefined,
       onSubmit: (text) => {
         modal = { type: "none" }
         focus = "sidebar"
@@ -1073,7 +1200,7 @@ async function bootstrap(
     const project = projects.find(p => p.id === wt.projectId)
     if (!project) return
 
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: `Settings for project: ${project.name}`,
@@ -1093,7 +1220,8 @@ async function bootstrap(
               projectSvc.update(project.id, { setupScript: scripts })
                 .pipe(Effect.catchAll(() => Effect.succeed(null as any)))
             ).then(() => refresh()).then(markDirty)
-          })
+          }, project)
+          if (project.setupScript.length === 0) startSetupSuggest(project.repoPath, project.defaultCommand)
         } else {
           modal = { type: "none" }
           focus = "sidebar"
@@ -1103,7 +1231,7 @@ async function bootstrap(
   }
 
   const handleGlobalSettings = () => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: "Global defaults (apply to new projects)",
@@ -1130,7 +1258,7 @@ async function bootstrap(
 
   // SGR mouse: \x1b[<button;col;row(M|m).  M = press/motion, m = release.
   // Buttons: 0/1/2 = left/middle/right press, 64/65 = wheel up/down, 32+ = drag.
-  const MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/
+  const MOUSE_RE_G = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
   const startInlineEdit = (worktreeId: string) => {
     const wt = worktrees.find(w => w.id === worktreeId)
@@ -1159,43 +1287,70 @@ async function bootstrap(
     markDirty()
   }
 
+  // True when the embedded app asked for mouse reporting itself (DECSET
+  // 1000/1002/1003); only then do clicks/wheel get forwarded to it.
+  const childWantsMouse = (): boolean => {
+    const h = activeHandle()
+    return !!h && h.terminal.modes.mouseTrackingMode !== "none"
+  }
+
   const handleMouse = (button: number, x: number, y: number, press: boolean): "handled" | "forward" | "drop" => {
-    // Wheel events: always handled locally to scroll the terminal panel
-    if (button === 64 || button === 65) {
-      if (activeHandle() && (sidebarHidden || x > SIDEBAR_WIDTH + 1)) {
-        scrollBy(button === 64 ? 3 : -3)
-        return "handled"
+    // Modals and inline edits own the screen: don't let clicks fall through.
+    if (modal.type !== "none" || inlineEdit) return "drop"
+    const inTerminal = (sidebarHidden || x > SIDEBAR_WIDTH + 1) && y <= termRows() && !!activeHandle()
+    // Wheel: bit 64 set; low bits are the direction, 4/8/16 are modifiers.
+    if (button & 64) {
+      const dir = button & 3
+      if (dir > 1 || !inTerminal) return "drop"
+      if (childWantsMouse()) return "forward"
+      const h = activeHandle()!
+      if (h.terminal.buffer.active.type === "alternate") {
+        // Full-screen app without mouse support: emulate the host's
+        // alternate-scroll behaviour by sending arrows to it.
+        h.write((dir === 0 ? "\x1b[A" : "\x1b[B").repeat(3))
+      } else {
+        scrollBy(dir === 0 ? 3 : -3)
       }
-      return "drop"
+      return "handled"
     }
     // Sidebar clicks: single = select+open, double = rename.
     // Each worktree now spans two rows (primary + project line).
     if (!sidebarHidden && x <= SIDEBAR_WIDTH && press && button === 0) {
-      const i = Math.floor((y - 3) / 2)
-      if (i < 0 || i >= worktrees.length) return "handled"
+      const i = sidebarRowToIndex(y, worktrees.length, selectedIndex, termRows(), viewMode, archivedWorktrees.length)
+      if (i === null) return "handled"
 
       const now = Date.now()
-      const isDouble = lastSidebarClick && lastSidebarClick.y === y && now - lastSidebarClick.time < 400
-      lastSidebarClick = { y, time: now }
-
       const wt = worktrees[i]!
+      const isDouble = lastSidebarClick && lastSidebarClick.id === wt.id && now - lastSidebarClick.time < DOUBLE_CLICK_MS
+      if (pendingClickOpen) { clearTimeout(pendingClickOpen); pendingClickOpen = null }
       if (isDouble) {
+        lastSidebarClick = null
         startInlineEdit(wt.id)
       } else {
+        // Select now; open after the double-click window so a second click can
+        // still turn this into a rename (opening hides the sidebar).
+        lastSidebarClick = { id: wt.id, time: now }
         selectedIndex = i
-        openWorktree(wt.id)
+        focus = "sidebar"
+        markDirty()
+        pendingClickOpen = setTimeout(() => {
+          pendingClickOpen = null
+          if (!inlineEdit && modal.type === "none" && worktrees[selectedIndex]?.id === wt.id) openWorktree(wt.id)
+        }, DOUBLE_CLICK_MS)
       }
       return "handled"
     }
-    // Terminal area: forward to PTY with adjusted coords
-    if ((sidebarHidden || x > SIDEBAR_WIDTH + 1) && activeHandle()) {
-      return "forward"
+    if (inTerminal) {
+      // Clicking the terminal panel focuses it.
+      if (press && focus !== "terminal") { focus = "terminal"; markDirty() }
+      return childWantsMouse() ? "forward" : "drop"
     }
     return "drop"
   }
 
   const onInput = (rawData: Buffer) => {
     let str = rawData.toString("utf-8")
+    if (DEBUG_KEYS) fs.appendFileSync(DEBUG_KEYS, JSON.stringify({ focus, modal: modal.type, str }) + "\n")
     markDirty()
 
 
@@ -1210,7 +1365,16 @@ async function bootstrap(
 
     if (ptyPasting) {
       const h = activeHandle()
-      if (h) h.write(str)
+      if (h) {
+        // Only wrap in paste markers if the agent enabled bracketed paste;
+        // otherwise it would receive literal ESC[200~ garbage.
+        if (h.terminal.modes.bracketedPasteMode) h.write(str)
+        else {
+          const plain = str.replace(/\x1b\[20[01]~/g, "")
+          if (plain) h.write(plain)
+        }
+        if (currentScrollOffset() > 0) scrollToTail()
+      }
       if (hasClose) ptyPasting = false
       return
     }
@@ -1220,41 +1384,91 @@ async function bootstrap(
     if (hasOpen || hasClose) {
       str = str.replace(/\x1b\[2(00|01)~/g, "")
       if (str.length === 0) return
+      dispatchKey(str) // a paste is one unit of text, never a run of keys
+      return
     }
 
+    // The terminal gets raw chunks (the agent does its own parsing). Everywhere
+    // else, several keys can arrive in one read ("jj", "path\r" when typing
+    // fast): split them so each is handled, instead of the whole chunk being
+    // mistaken for one unknown key or one blob of text.
+    if (focus === "terminal" && modal.type === "none" && !inlineEdit) {
+      dispatchKey(str)
+      return
+    }
+    for (const key of splitKeys(str)) {
+      // Text fields take runs of typed text at once; elsewhere every
+      // character is its own command ("jj" = move down twice).
+      const textEntry = !!inlineEdit || modal.type === "input" || modal.type === "textarea"
+      if (textEntry || key.length === 1 || key.startsWith("\x1b")) dispatchKey(key)
+      else for (const ch of key) dispatchKey(ch)
+    }
+  }
+
+  // Escape sequences (CSI incl. SGR mouse, SS3, Alt+key), runs of printable
+  // text, and single control bytes.
+  const KEY_RE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1bO.|\x1b[\s\S]?|[^\x00-\x1f\x7f\x1b]+|[\s\S]/g
+  // If a previous program left the kitty keyboard protocol on, plain keys can
+  // arrive as CSI-u (Tab = ESC[9u). Map the unmodified basics back.
+  const CSI_U_PLAIN: Record<string, string> = { "9": "\t", "13": "\r", "27": "\x1b", "127": "\x7f" }
+  const splitKeys = (str: string): string[] =>
+    (str.match(KEY_RE) ?? []).map(k => {
+      const m = /^\x1b\[(\d+)(?:;1)?u$/.exec(k)
+      return m && CSI_U_PLAIN[m[1]!] ? CSI_U_PLAIN[m[1]!]! : k
+    })
+
+  const dispatchKey = (str: string) => {
     // A second Ctrl+C must NOT confirm — hammering Ctrl+C is exactly the habit
     // this guard exists to survive. Ignore it while any modal/edit is up.
+    // In terminal focus Ctrl+C belongs to the agent (interrupt / clear input).
     if (str === "\x03") {
+      if (focus === "terminal" && modal.type === "none" && !inlineEdit && activeHandle()) {
+        activeHandle()!.write(str)
+        return
+      }
       if (modal.type === "none" && !inlineEdit) confirmQuit()
       return
     }
 
     // F1..F9: jump directly to that worktree from any focus.
-    if (FKEY_TO_NUM[str] !== undefined) {
+    if (FKEY_TO_NUM[str] !== undefined && modal.type === "none" && !inlineEdit) {
       jumpToWorktree(FKEY_TO_NUM[str]! - 1)
       return
     }
 
-    // Mouse events: parse and dispatch
-    const m = str.match(MOUSE_RE)
-    if (m) {
-      const button = parseInt(m[1]!, 10)
-      const x = parseInt(m[2]!, 10)
-      const y = parseInt(m[3]!, 10)
-      const press = m[4] === "M"
-      const decision = handleMouse(button, x, y, press)
-      if (decision === "forward") {
-        const h = activeHandle()
-        if (h) {
-          const newX = sidebarHidden ? x : x - (SIDEBAR_WIDTH + 1)
-          h.write(`\x1b[<${button};${newX};${y}${m[4]}`)
+    // Mouse events: a fast wheel delivers many reports in one read, possibly
+    // mixed with keys. Dispatch every report; pass leftover text on in order.
+    if (str.includes("\x1b[<")) {
+      let rest = ""
+      let last = 0
+      for (const m of str.matchAll(MOUSE_RE_G)) {
+        rest += str.slice(last, m.index)
+        last = m.index! + m[0].length
+        const button = parseInt(m[1]!, 10)
+        const x = parseInt(m[2]!, 10)
+        const y = parseInt(m[3]!, 10)
+        const decision = handleMouse(button, x, y, m[4] === "M")
+        if (decision === "forward") {
+          const h = activeHandle()
+          if (h) {
+            const newX = sidebarHidden ? x : x - (SIDEBAR_WIDTH + 1)
+            h.write(`\x1b[<${button};${newX};${y}${m[4]}`)
+          }
         }
       }
-      return
+      if (last > 0) {
+        str = rest + str.slice(last)
+        if (str.length === 0) return
+      }
     }
 
     if (inlineEdit) { onInlineEditInput(str); return }
-    if (modal.type !== "none") { onModalInput(str); return }
+    if (modal.type !== "none") {
+      onModalInput(str)
+      // Closing/saving the setup editor abandons any in-flight suggestion.
+      if (modal.type !== "textarea") cancelSetupSuggest()
+      return
+    }
     if (focus === "terminal") { onTerminalInput(str); return }
     onSidebarInput(str)
   }
@@ -1294,6 +1508,16 @@ async function bootstrap(
   const openWorktree = async (wtId: string) => {
     // Still-cloning placeholders have no real path/worktree yet — ignore.
     if (cloning.has(wtId)) return
+    // Directory removed behind our back: say so instead of launching an agent
+    // that exits immediately with a bare "Session ended".
+    const target = findWorktree(wtId)
+    if (target && !ptySvc.get(wtId) && !fs.existsSync(target.path)) {
+      showErrorModal(
+        `Worktree directory missing`,
+        `"${target.displayName}" no longer exists on disk:\n${target.path}\n\nArchive or delete it from the sidebar.`,
+      )
+      return
+    }
     activeWorktreeId = wtId
     setSetting(SETTING_LAST_ACTIVE, wtId)
     // Opening a worktree marks it read: clear any agent attention/notification.
@@ -1337,7 +1561,7 @@ async function bootstrap(
     if (!wt) return
     const wtId = wt.id
     const displayName = wt.displayName
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Delete permanently",
@@ -1533,81 +1757,9 @@ async function bootstrap(
     if (str === "\x1b[5;2~") { scrollBy(termRows()); return }
     if (str === "\x1b[6;2~") { scrollBy(-termRows()); return }
 
-    // Wheel-as-arrows → treemux scroll. The host terminal (Ghostty, iTerm2,
-    // etc.) in alt-screen with mouse reporting off translates mouse-wheel
-    // notches into Up/Down arrow sequences. Many embedded TUIs (including
-    // Claude Code) don't actually respond to PgUp/PgDn either, so we can't
-    // delegate scrolling to them. Instead, scroll treemux's own panel
-    // offset directly when we detect a wheel arrow burst (≥2 arrows in one
-    // chunk OR a second same-direction arrow within WHEEL_WINDOW_MS — far
-    // faster than auto-repeat at ~33ms).
-    //
-    // To avoid the first arrow of every wheel burst leaking through to the
-    // embedded app (which would briefly recall input history on every
-    // scroll), single arrows are *deferred* by WHEEL_WINDOW_MS. If a
-    // follow-up same-direction arrow arrives, the pair is treated as wheel
-    // and the deferred forward is canceled. Otherwise the held arrow is
-    // forwarded after the timeout — option-list navigation still works,
-    // just with imperceptible latency.
-    const upOnly = /^(?:\x1b\[A|\x1bOA)+$/.test(str)
-    const downOnly = /^(?:\x1b\[B|\x1bOB)+$/.test(str)
-    if (upOnly || downOnly) {
-      const dir: "up" | "down" = upOnly ? "up" : "down"
-      const arrowCount = str.length / 3
-
-      // Follow-up arrow same direction → wheel: cancel the pending forward
-      // and scroll, including the count from the pending arrow.
-      if (pendingArrow && pendingArrow.dir === dir) {
-        clearTimeout(pendingArrow.timer)
-        const pendingCount = pendingArrow.str.length / 3
-        pendingArrow = null
-        scrollBy(dir === "up" ? pendingCount + arrowCount : -(pendingCount + arrowCount))
-        return
-      }
-
-      // Multi-arrow chunk in one read → unambiguously a wheel burst.
-      if (arrowCount >= 2) {
-        scrollBy(dir === "up" ? arrowCount : -arrowCount)
-        return
-      }
-
-      // Single arrow. If there's a stale pending arrow (different
-      // direction), flush it first so its forward order is preserved.
-      if (pendingArrow) {
-        clearTimeout(pendingArrow.timer)
-        const flushed = pendingArrow
-        pendingArrow = null
-        const h = activeHandle()
-        if (h) h.write(flushed.str)
-      }
-      const capturedStr = str
-      const capturedDir = dir
-      pendingArrow = {
-        dir: capturedDir,
-        str: capturedStr,
-        timer: setTimeout(() => {
-          pendingArrow = null
-          const h2 = activeHandle()
-          if (h2) h2.write(capturedStr)
-          markDirty()
-        }, WHEEL_WINDOW_MS),
-      }
-      return
-    }
-
-    // Any non-arrow input flushes a pending arrow so its order is preserved.
-    if (pendingArrow) {
-      clearTimeout(pendingArrow.timer)
-      const flushed = pendingArrow
-      pendingArrow = null
-      const h2 = activeHandle()
-      if (h2) h2.write(flushed.str)
-    }
-
-    // Any other key resets scroll to follow-tail
-    if (currentScrollOffset() > 0 && str.length === 1 && str >= " ") {
-      scrollToTail()
-    }
+    // Anything sent to the agent (typing, Enter, Backspace, arrows…) jumps
+    // back to the live tail so you see its effect.
+    if (currentScrollOffset() > 0) scrollToTail()
     // Submitting into an archivable worktree un-archives it. Keyed on Enter
     // rather than any keystroke so that scrolling or Ctrl-C'ing around in a
     // finished worktree doesn't spuriously light it back up.
@@ -1620,44 +1772,83 @@ async function bootstrap(
     if (str === "\x1b") {
       if (modal.type === "confirm" && modal.onCancel) { modal.onCancel(); return }
       modal = { type: "none" }
-      focus = activeHandle() ? "terminal" : "sidebar"
+      restoreFocus()
       return
     }
 
     // Error modal: any key dismisses
     if (modal.type === "error") {
       modal = { type: "none" }
-      focus = activeHandle() ? "terminal" : "sidebar"
+      restoreFocus()
+      return
+    }
+
+    if (modal.type === "textarea" && str === "\x07") {
+      modal.onSuggest?.()
       return
     }
 
     switch (modal.type) {
-      case "input":
+      case "input": {
+        const v = modal.value
+        const cur = Math.min(modal.cursor ?? v.length, v.length)
+        const set = (value: string, cursor: number) => {
+          if (modal.type === "input") modal = { ...modal, value, cursor, hints: undefined, error: undefined }
+        }
+        // Word boundary for Opt+←/→/Backspace: whitespace or "/" (path segments).
+        const wordLeft = (i: number) => {
+          let j = i
+          while (j > 0 && /[\s/]/.test(v[j - 1]!)) j--
+          while (j > 0 && !/[\s/]/.test(v[j - 1]!)) j--
+          return j
+        }
+        const wordRight = (i: number) => {
+          let j = i
+          while (j < v.length && /[\s/]/.test(v[j]!)) j++
+          while (j < v.length && !/[\s/]/.test(v[j]!)) j++
+          return j
+        }
         if (str === "\r") {
-          modal.onSubmit(modal.value.trim())
-        } else if (str === "\x7f") {
-          modal = { ...modal, value: modal.value.slice(0, -1) }
+          modal.onSubmit(v.trim())
+        } else if (str === "\x7f" || str === "\b") {
+          if (cur > 0) set(v.slice(0, cur - 1) + v.slice(cur), cur - 1)
+        } else if (str === "\x1b[3~") {
+          set(v.slice(0, cur) + v.slice(cur + 1), cur)
         } else if (str === "\x15") {
-          // Cmd+Backspace: clear entire input
-          modal = { ...modal, value: "" }
-        } else if (str === "\x17") {
-          // Opt+Backspace: delete last word (or last path segment)
-          const trimmed = modal.value.replace(/[^\s/]+[\s/]*$/, "").replace(/[\s/]+$/, "")
-          modal = { ...modal, value: trimmed }
+          // Cmd+Backspace: delete to start of line
+          set(v.slice(cur), 0)
+        } else if (str === "\x17" || str === "\x1b\x7f") {
+          // Opt+Backspace: delete previous word / path segment
+          const j = wordLeft(cur)
+          set(v.slice(0, j) + v.slice(cur), j)
+        } else if (str === "\x1b[D" || str === "\x02") {
+          set(v, Math.max(0, cur - 1))
+        } else if (str === "\x1b[C" || str === "\x06") {
+          set(v, Math.min(v.length, cur + 1))
+        } else if (str === "\x1bb" || str === "\x1b[1;3D") {
+          set(v, wordLeft(cur))
+        } else if (str === "\x1bf" || str === "\x1b[1;3C") {
+          set(v, wordRight(cur))
+        } else if (str === "\x1b[H" || str === "\x1bOH" || str === "\x01" || str === "\x1b[1;9D") {
+          set(v, 0)
+        } else if (str === "\x1b[F" || str === "\x1bOF" || str === "\x05" || str === "\x1b[1;9C") {
+          set(v, v.length)
         } else if (str === "\t") {
-          // Tab complete (filesystem paths)
-          modal = { ...modal, value: completePath(modal.value) }
+          // Tab complete (filesystem paths); list candidates when ambiguous.
+          const { value, candidates } = completePath(v)
+          modal = { ...modal, value, cursor: value.length, hints: candidates.length > 0 ? candidates : undefined }
         } else if (str.startsWith("\x1b")) {
           // Unhandled escape sequence (arrows, fn keys, etc.) — ignore so
           // we don't append "[A" etc. to the value.
         } else {
-          // Accept typed chars AND multi-char pastes; strip control bytes.
-          const text = filterPrintable(str)
-          if (text.length > 0) {
-            modal = { ...modal, value: modal.value + text }
-          }
+          // Accept typed chars AND multi-char pastes; strip control bytes. A
+          // multi-line paste keeps only its first line (single-line input).
+          const firstLine = str.split(/\r\n|\r|\n/).find(l => l.trim()) ?? ""
+          const text = filterPrintable(firstLine)
+          if (text.length > 0) set(v.slice(0, cur) + text + v.slice(cur), cur + text.length)
         }
         break
+      }
 
       case "textarea":
         if (str === "\x04") {
@@ -1669,7 +1860,7 @@ async function bootstrap(
         } else if (str === "\x15") {
           const idx = modal.value.lastIndexOf("\n")
           modal = { ...modal, value: idx >= 0 ? modal.value.slice(0, idx + 1) : "" }
-        } else if (str === "\x17") {
+        } else if (str === "\x17" || str === "\x1b\x7f") {
           const lastNl = modal.value.lastIndexOf("\n")
           const head = modal.value.slice(0, lastNl + 1)
           const tail = modal.value.slice(lastNl + 1)
@@ -1727,7 +1918,7 @@ async function bootstrap(
           const editor = availableEditors[modal.selectedIndex]!
           const wtId = modal.worktreeId
           modal = { type: "none" }
-          focus = activeHandle() ? "terminal" : "sidebar"
+          restoreFocus()
           const wt = worktrees.find(w => w.id === wtId)
           if (wt) openEditor(editor, wt.path)
         } else if (str === "j" || str === "\x1b[B") {
@@ -1762,7 +1953,8 @@ async function bootstrap(
   // Mouse reporting is enabled lazily based on focus — see syncMouseMode.
   // We never want it on while the user is interacting with the embedded
   // terminal, because it hijacks drag-to-select and Cmd+Click on URLs.
-  process.stdout.write(ALT_SCREEN_ON + BPASTE_ON)
+  // CSI = 0 u: clear kitty keyboard flags a previous program may have left on.
+  process.stdout.write(ALT_SCREEN_ON + BPASTE_ON + "\x1b[=0u")
   if (process.stdin.isTTY) {
     process.stdin.setRawMode(true)
   }

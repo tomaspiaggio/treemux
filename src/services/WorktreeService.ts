@@ -76,6 +76,11 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
     readonly reorder: (
       orderedIds: readonly string[]
     ) => Effect.Effect<void, ConfigWriteError>
+    // The ref PRs should target / new worktrees branch from (e.g.
+    // "origin/master"), resolved once per project and cached.
+    readonly baseBranchFor: (
+      projectId: string
+    ) => Effect.Effect<string, GitError | ConfigReadError | ProjectNotFoundError>
     readonly checkMerged: (
       worktreeId: string
     ) => Effect.Effect<boolean, GitError | ConfigReadError>
@@ -93,6 +98,8 @@ export const WorktreeServiceLive = Layer.effect(
     // project is archived or removed, there's nothing left to keep working — so
     // free any remaining (archived) worktrees from disk and purge the project
     // record along with all its worktree rows. No-op for live projects.
+    const baseBranchCache = new Map<string, string>()
+
     const purgeOrphanedProject = (projectId: string) =>
       Effect.gen(function* () {
         const cfg = yield* config.load
@@ -303,6 +310,18 @@ export const WorktreeServiceLive = Layer.effect(
         }),
 
       reorder: (orderedIds) => config.saveOrder(orderedIds),
+
+      baseBranchFor: (projectId) =>
+        Effect.gen(function* () {
+          const cached = baseBranchCache.get(projectId)
+          if (cached) return cached
+          const cfg = yield* config.load
+          const project = cfg.projects.find((p) => p.id === projectId)
+          if (!project) return yield* new ProjectNotFoundError({ projectId })
+          const ref = yield* git.resolveBaseBranch(project.repoPath)
+          baseBranchCache.set(projectId, ref)
+          return ref
+        }),
 
       checkMerged: (worktreeId) =>
         Effect.gen(function* () {
