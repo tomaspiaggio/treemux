@@ -35,6 +35,7 @@ import {
   BPASTE_ON,
   BPASTE_OFF,
   SIDEBAR_WIDTH,
+  sidebarRowToIndex,
   scrollOffsetOf,
   type ModalState,
 } from "./renderer.js"
@@ -155,6 +156,15 @@ async function bootstrap(
     try { process.kill(pid, "SIGTERM") } catch {}
   }
   let focus: "sidebar" | "terminal" | "modal" = "sidebar"
+  // Where focus returns when a modal is dismissed (Esc / error ack).
+  let focusBeforeModal: "sidebar" | "terminal" = "sidebar"
+  const enterModal = () => {
+    if (focus !== "modal") focusBeforeModal = focus
+    focus = "modal"
+  }
+  const restoreFocus = () => {
+    focus = focusBeforeModal === "terminal" && activeHandle() ? "terminal" : "sidebar"
+  }
   let selectedIndex = 0
   let activeWorktreeId: string | null = null
   let modal: ModalState = { type: "none" }
@@ -167,7 +177,9 @@ async function bootstrap(
   let running = true
   let dirty = true
   let inlineEdit: { worktreeId: string; value: string } | null = null
-  let lastSidebarClick: { y: number; time: number } | null = null
+  let lastSidebarClick: { id: string; time: number } | null = null
+  let pendingClickOpen: ReturnType<typeof setTimeout> | null = null
+  const DOUBLE_CLICK_MS = 300
   let sidebarHidden = false
   let ptyPasting = false
   // PR detection (via `gh pr list`). null = checked, no PR; undefined = not checked yet.
@@ -225,7 +237,7 @@ async function bootstrap(
   }
 
   const showErrorModal = (title: string, message: string) => {
-    focus = "modal"
+    enterModal()
     modal = { type: "error", title, message }
     markDirty()
   }
@@ -706,7 +718,7 @@ async function bootstrap(
   // to No; Esc/n/Enter all back out.
   const confirmQuit = () => {
     const prevFocus = focus
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Quit treemux",
@@ -800,14 +812,19 @@ async function bootstrap(
   }
 
   const startOnboarding = () => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "input",
       title: "Local path to git repo on your machine (Tab to complete, ~ supported)",
       placeholder: "/Users/you/code/myrepo",
       value: "",
       onSubmit: (rawPath) => {
-        const repoPath = expandTilde(rawPath)
+        const fail = (error: string) => { if (modal.type === "input") modal = { ...modal, error } }
+        if (!rawPath) return fail("Enter the path to a git repository")
+        const repoPath = path.resolve(expandTilde(rawPath))
+        if (!fs.existsSync(repoPath)) return fail(`No such directory: ${repoPath}`)
+        const git = Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], { cwd: repoPath, stderr: "pipe" })
+        if (git.exitCode !== 0) return fail("Not a git repository (run git init and make a commit first)")
         const defaultName = path.basename(repoPath)
         const defaultCmd = getGlobalDefaultCommand()
         const defaultSetupScripts = getGlobalSetupScripts()
@@ -818,6 +835,11 @@ async function bootstrap(
           value: defaultName,
           onSubmit: (name) => {
             const finalName = name || defaultName
+            if (!finalName) { if (modal.type === "input") modal = { ...modal, error: "Enter a project name" }; return }
+            if (projects.some(p => p.name === finalName && !p.deletedAt)) {
+              if (modal.type === "input") modal = { ...modal, error: `A project named "${finalName}" already exists` }
+              return
+            }
             const cmdOptions: CommandType[] = ["claude", "codex", "opencode", "custom"]
             modal = {
               type: "select",
@@ -875,7 +897,7 @@ async function bootstrap(
       startOnboarding()
       return
     }
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: "Select project (or add new)",
@@ -903,7 +925,7 @@ async function bootstrap(
         if (archivedCount > 0) parts.push(`${archivedCount} archived worktree${archivedCount === 1 ? "" : "s"} will be deleted`)
         if (activeCount > 0) parts.push(`${activeCount} open worktree${activeCount === 1 ? "" : "s"} will keep running`)
         const suffix = parts.length > 0 ? ` (${parts.join("; ")})` : ""
-        focus = "modal"
+        enterModal()
         modal = {
           type: "confirm",
           title: "Delete project",
@@ -945,7 +967,7 @@ async function bootstrap(
       showToast("Already sleeping")
       return
     }
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Sleep worktree",
@@ -969,7 +991,7 @@ async function bootstrap(
   const handleArchive = () => {
     const wt = worktrees[selectedIndex]
     if (!wt) return
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Archive worktree",
@@ -997,7 +1019,7 @@ async function bootstrap(
   const handleEditorPicker = () => {
     const wt = worktrees[selectedIndex]
     if (!wt || availableEditors.length === 0) return
-    focus = "modal"
+    enterModal()
     modal = { type: "editor-picker", worktreeId: wt.id, selectedIndex: 0 }
   }
 
@@ -1040,7 +1062,7 @@ async function bootstrap(
   ) => {
     const options: CommandType[] = ["claude", "codex", "opencode", "custom"]
     const startIdx = Math.max(0, options.indexOf(current))
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title,
@@ -1099,7 +1121,7 @@ async function bootstrap(
     onSubmit: (scripts: string[]) => void,
     project?: { repoPath: string; defaultCommand: CommandType },
   ) => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "textarea",
       title,
@@ -1122,7 +1144,7 @@ async function bootstrap(
     const project = projects.find(p => p.id === wt.projectId)
     if (!project) return
 
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: `Settings for project: ${project.name}`,
@@ -1153,7 +1175,7 @@ async function bootstrap(
   }
 
   const handleGlobalSettings = () => {
-    focus = "modal"
+    enterModal()
     modal = {
       type: "select",
       title: "Global defaults (apply to new projects)",
@@ -1238,19 +1260,27 @@ async function bootstrap(
     // Sidebar clicks: single = select+open, double = rename.
     // Each worktree now spans two rows (primary + project line).
     if (!sidebarHidden && x <= SIDEBAR_WIDTH && press && button === 0) {
-      const i = Math.floor((y - 3) / 2)
-      if (i < 0 || i >= worktrees.length) return "handled"
+      const i = sidebarRowToIndex(y, worktrees.length, selectedIndex, termRows(), viewMode, archivedWorktrees.length)
+      if (i === null) return "handled"
 
       const now = Date.now()
-      const isDouble = lastSidebarClick && lastSidebarClick.y === y && now - lastSidebarClick.time < 400
-      lastSidebarClick = { y, time: now }
-
       const wt = worktrees[i]!
+      const isDouble = lastSidebarClick && lastSidebarClick.id === wt.id && now - lastSidebarClick.time < DOUBLE_CLICK_MS
+      if (pendingClickOpen) { clearTimeout(pendingClickOpen); pendingClickOpen = null }
       if (isDouble) {
+        lastSidebarClick = null
         startInlineEdit(wt.id)
       } else {
+        // Select now; open after the double-click window so a second click can
+        // still turn this into a rename (opening hides the sidebar).
+        lastSidebarClick = { id: wt.id, time: now }
         selectedIndex = i
-        openWorktree(wt.id)
+        focus = "sidebar"
+        markDirty()
+        pendingClickOpen = setTimeout(() => {
+          pendingClickOpen = null
+          if (!inlineEdit && modal.type === "none" && worktrees[selectedIndex]?.id === wt.id) openWorktree(wt.id)
+        }, DOUBLE_CLICK_MS)
       }
       return "handled"
     }
@@ -1278,7 +1308,16 @@ async function bootstrap(
 
     if (ptyPasting) {
       const h = activeHandle()
-      if (h) h.write(str)
+      if (h) {
+        // Only wrap in paste markers if the agent enabled bracketed paste;
+        // otherwise it would receive literal ESC[200~ garbage.
+        if (h.terminal.modes.bracketedPasteMode) h.write(str)
+        else {
+          const plain = str.replace(/\x1b\[20[01]~/g, "")
+          if (plain) h.write(plain)
+        }
+        if (currentScrollOffset() > 0) scrollToTail()
+      }
       if (hasClose) ptyPasting = false
       return
     }
@@ -1300,7 +1339,13 @@ async function bootstrap(
       dispatchKey(str)
       return
     }
-    for (const key of splitKeys(str)) dispatchKey(key)
+    for (const key of splitKeys(str)) {
+      // Text fields take runs of typed text at once; elsewhere every
+      // character is its own command ("jj" = move down twice).
+      const textEntry = !!inlineEdit || modal.type === "input" || modal.type === "textarea"
+      if (textEntry || key.length === 1 || key.startsWith("\x1b")) dispatchKey(key)
+      else for (const ch of key) dispatchKey(ch)
+    }
   }
 
   // Escape sequences (CSI incl. SGR mouse, SS3, Alt+key), runs of printable
@@ -1311,13 +1356,18 @@ async function bootstrap(
   const dispatchKey = (str: string) => {
     // A second Ctrl+C must NOT confirm — hammering Ctrl+C is exactly the habit
     // this guard exists to survive. Ignore it while any modal/edit is up.
+    // In terminal focus Ctrl+C belongs to the agent (interrupt / clear input).
     if (str === "\x03") {
+      if (focus === "terminal" && modal.type === "none" && !inlineEdit && activeHandle()) {
+        activeHandle()!.write(str)
+        return
+      }
       if (modal.type === "none" && !inlineEdit) confirmQuit()
       return
     }
 
     // F1..F9: jump directly to that worktree from any focus.
-    if (FKEY_TO_NUM[str] !== undefined) {
+    if (FKEY_TO_NUM[str] !== undefined && modal.type === "none" && !inlineEdit) {
       jumpToWorktree(FKEY_TO_NUM[str]! - 1)
       return
     }
@@ -1437,7 +1487,7 @@ async function bootstrap(
     if (!wt) return
     const wtId = wt.id
     const displayName = wt.displayName
-    focus = "modal"
+    enterModal()
     modal = {
       type: "confirm",
       title: "Delete permanently",
@@ -1633,10 +1683,9 @@ async function bootstrap(
     if (str === "\x1b[5;2~") { scrollBy(termRows()); return }
     if (str === "\x1b[6;2~") { scrollBy(-termRows()); return }
 
-    // Any other key resets scroll to follow-tail
-    if (currentScrollOffset() > 0 && str.length === 1 && str >= " ") {
-      scrollToTail()
-    }
+    // Anything sent to the agent (typing, Enter, Backspace, arrows…) jumps
+    // back to the live tail so you see its effect.
+    if (currentScrollOffset() > 0) scrollToTail()
     // Submitting into an archivable worktree un-archives it. Keyed on Enter
     // rather than any keystroke so that scrolling or Ctrl-C'ing around in a
     // finished worktree doesn't spuriously light it back up.
@@ -1649,14 +1698,14 @@ async function bootstrap(
     if (str === "\x1b") {
       if (modal.type === "confirm" && modal.onCancel) { modal.onCancel(); return }
       modal = { type: "none" }
-      focus = activeHandle() ? "terminal" : "sidebar"
+      restoreFocus()
       return
     }
 
     // Error modal: any key dismisses
     if (modal.type === "error") {
       modal = { type: "none" }
-      focus = activeHandle() ? "terminal" : "sidebar"
+      restoreFocus()
       return
     }
 
@@ -1670,7 +1719,7 @@ async function bootstrap(
         const v = modal.value
         const cur = Math.min(modal.cursor ?? v.length, v.length)
         const set = (value: string, cursor: number) => {
-          if (modal.type === "input") modal = { ...modal, value, cursor, hints: undefined }
+          if (modal.type === "input") modal = { ...modal, value, cursor, hints: undefined, error: undefined }
         }
         // Word boundary for Opt+←/→/Backspace: whitespace or "/" (path segments).
         const wordLeft = (i: number) => {
@@ -1718,8 +1767,10 @@ async function bootstrap(
           // Unhandled escape sequence (arrows, fn keys, etc.) — ignore so
           // we don't append "[A" etc. to the value.
         } else {
-          // Accept typed chars AND multi-char pastes; strip control bytes.
-          const text = filterPrintable(str)
+          // Accept typed chars AND multi-char pastes; strip control bytes. A
+          // multi-line paste keeps only its first line (single-line input).
+          const firstLine = str.split(/\r\n|\r|\n/).find(l => l.trim()) ?? ""
+          const text = filterPrintable(firstLine)
           if (text.length > 0) set(v.slice(0, cur) + text + v.slice(cur), cur + text.length)
         }
         break
@@ -1793,7 +1844,7 @@ async function bootstrap(
           const editor = availableEditors[modal.selectedIndex]!
           const wtId = modal.worktreeId
           modal = { type: "none" }
-          focus = activeHandle() ? "terminal" : "sidebar"
+          restoreFocus()
           const wt = worktrees.find(w => w.id === wtId)
           if (wt) openEditor(editor, wt.path)
         } else if (str === "j" || str === "\x1b[B") {

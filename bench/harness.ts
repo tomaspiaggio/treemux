@@ -55,8 +55,9 @@ export interface Sandbox {
 
 const DEFAULT_STUBS: Record<string, string> = {
   // Fake agent: prints a banner, echoes every line typed, logs argv.
-  claude: `echo "$@" >> "$HOME/claude-argv.log"; echo "FAKE-CLAUDE ready ($*)"; while IFS= read -r line; do echo "claude got: $line"; done`,
-  codex: `echo "FAKE-CODEX ready ($*)"; while IFS= read -r line; do echo "codex got: $line"; done`,
+  // Headless calls (-p, e.g. setup-script suggestions) answer with nothing.
+  claude: `if [ "$1" = "-p" ]; then exit 0; fi; echo "$@" >> "$HOME/claude-argv.log"; echo "FAKE-CLAUDE ready"; while IFS= read -r line; do echo "claude got: $line"; done`,
+  codex: `echo "$@" >> "$HOME/codex-argv.log"; echo "FAKE-CODEX ready"; while IFS= read -r line; do echo "codex got: $line"; done`,
   opencode: `echo "FAKE-OPENCODE ready"; while IFS= read -r line; do echo "opencode got: $line"; done`,
   gh: `exit 0`,
 }
