@@ -131,12 +131,8 @@ export const WorktreeServiceLive = Layer.effect(
               }),
           })
           yield* git.fetch(project.repoPath).pipe(Effect.catchAll(() => Effect.void))
-          yield* git.addWorktree(
-            project.repoPath,
-            wtPath,
-            params.branchName,
-            params.baseBranch ?? "origin/main"
-          )
+          const baseBranch = params.baseBranch ?? (yield* git.resolveBaseBranch(project.repoPath))
+          yield* git.addWorktree(project.repoPath, wtPath, params.branchName, baseBranch)
           const now = new Date().toISOString()
           const entry = new WorktreeEntry({
             id: nanoid(),
