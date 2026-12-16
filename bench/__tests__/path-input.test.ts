@@ -76,3 +76,15 @@ test("long paths scroll horizontally instead of overflowing the modal", async ()
     expect(b.cursor().x).toBeLessThan(row.lastIndexOf("│"))
   } finally { await done() }
 }, 15000)
+
+test("Tab on a bare ~ completes to ~/ and CSI-u Tab works", async () => {
+  const { b, done } = await onboarding()
+  try {
+    await b.type("~")
+    await b.send(Keys.tab)
+    await caretAfter(b, "> ~/")
+    await b.type("co")
+    await b.send("\x1b[9u") // Tab under the kitty keyboard protocol
+    await caretAfter(b, "> ~/code/")
+  } finally { await done() }
+}, 15000)

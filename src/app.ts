@@ -75,7 +75,7 @@ async function bootstrap(
   const SETTING_LAST_ACTIVE = "last_active_worktree_id"
 
   const expandTilde = (input: string): string =>
-    input.startsWith("~/") ? path.join(homedir(), input.slice(2)) : input
+    input === "~" ? homedir() : input.startsWith("~/") ? path.join(homedir(), input.slice(2)) : input
 
   // Filesystem tab-completion: completes the common prefix of matching
   // entries in the indicated directory. Appends "/" when the unique match
@@ -83,6 +83,8 @@ async function bootstrap(
   const completePath = (input: string): { value: string; candidates: string[] } => {
     const none = { value: input, candidates: [] as string[] }
     if (!input) return none
+    // Bare "~" completes to the home directory itself.
+    if (input === "~") return { value: "~/", candidates: [] }
     const lookup = expandTilde(input)
     const endsWithSlash = lookup.endsWith("/")
     const dir = endsWithSlash ? lookup : path.dirname(lookup)
@@ -155,6 +157,8 @@ async function bootstrap(
   const killProcess = (pid: number) => {
     try { process.kill(pid, "SIGTERM") } catch {}
   }
+  // TREEMUX_DEBUG_KEYS=/path/to/log records every raw input chunk.
+  const DEBUG_KEYS = process.env.TREEMUX_DEBUG_KEYS
   let focus: "sidebar" | "terminal" | "modal" = "sidebar"
   // Where focus returns when a modal is dismissed (Esc / error ack).
   let focusBeforeModal: "sidebar" | "terminal" = "sidebar"
@@ -1346,6 +1350,7 @@ async function bootstrap(
 
   const onInput = (rawData: Buffer) => {
     let str = rawData.toString("utf-8")
+    if (DEBUG_KEYS) fs.appendFileSync(DEBUG_KEYS, JSON.stringify({ focus, modal: modal.type, str }) + "\n")
     markDirty()
 
 
@@ -1403,7 +1408,14 @@ async function bootstrap(
   // Escape sequences (CSI incl. SGR mouse, SS3, Alt+key), runs of printable
   // text, and single control bytes.
   const KEY_RE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1bO.|\x1b[\s\S]?|[^\x00-\x1f\x7f\x1b]+|[\s\S]/g
-  const splitKeys = (str: string): string[] => str.match(KEY_RE) ?? []
+  // If a previous program left the kitty keyboard protocol on, plain keys can
+  // arrive as CSI-u (Tab = ESC[9u). Map the unmodified basics back.
+  const CSI_U_PLAIN: Record<string, string> = { "9": "\t", "13": "\r", "27": "\x1b", "127": "\x7f" }
+  const splitKeys = (str: string): string[] =>
+    (str.match(KEY_RE) ?? []).map(k => {
+      const m = /^\x1b\[(\d+)(?:;1)?u$/.exec(k)
+      return m && CSI_U_PLAIN[m[1]!] ? CSI_U_PLAIN[m[1]!]! : k
+    })
 
   const dispatchKey = (str: string) => {
     // A second Ctrl+C must NOT confirm — hammering Ctrl+C is exactly the habit
@@ -1941,7 +1953,8 @@ async function bootstrap(
   // Mouse reporting is enabled lazily based on focus — see syncMouseMode.
   // We never want it on while the user is interacting with the embedded
   // terminal, because it hijacks drag-to-select and Cmd+Click on URLs.
-  process.stdout.write(ALT_SCREEN_ON + BPASTE_ON)
+  // CSI = 0 u: clear kitty keyboard flags a previous program may have left on.
+  process.stdout.write(ALT_SCREEN_ON + BPASTE_ON + "\x1b[=0u")
   if (process.stdin.isTTY) {
     process.stdin.setRawMode(true)
   }
