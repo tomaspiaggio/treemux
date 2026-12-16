@@ -16,6 +16,10 @@ export const ALT_SCREEN_ON = `${CSI}?1049h`
 export const ALT_SCREEN_OFF = `${CSI}?1049l`
 export const HIDE_CURSOR = `${CSI}?25l`
 export const SHOW_CURSOR = `${CSI}?25h`
+// Synchronized output (DEC 2026): the host applies the frame atomically, so a
+// frame split across PTY reads never shows half-painted (no tearing/flicker).
+export const SYNC_BEGIN = `${CSI}?2026h`
+export const SYNC_END = `${CSI}?2026l`
 export const CLEAR = `${CSI}2J`
 export const SGR_RESET = `${CSI}0m`
 export const CLEAR_RIGHT = `${CSI}0K`
@@ -71,7 +75,14 @@ export type ModalState =
       /** Tab-completion candidates shown under the input (cleared on edit). */
       hints?: readonly string[]
     }
-  | { type: "textarea"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void }
+  | {
+      type: "textarea"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void
+      /** Ctrl+G handler (e.g. ask the agent to suggest setup commands). */
+      onSuggest?: () => void
+      /** Non-empty while a suggestion is in flight; shown next to a spinner. */
+      loading?: string
+      suggestToken?: number
+    }
   | { type: "select"; title: string; options: string[]; selectedIndex: number; onSelect: (v: string) => void; onDelete?: (idx: number) => void; deletableCount?: number }
   // `choice` opts into a Yes/No button row (arrow-selectable, Enter activates)
   // instead of the bare y/n prompt — use it when the default should be "don't".
@@ -133,7 +144,7 @@ export function paintFrame(opts: FrameOpts): string {
   const termStartCol = sidebarHidden ? 1 : SIDEBAR_WIDTH + 2
   const termCols = sidebarHidden ? cols : cols - SIDEBAR_WIDTH - 1
 
-  let out = HIDE_CURSOR
+  let out = SYNC_BEGIN + HIDE_CURSOR
 
   if (!sidebarHidden) {
     out += paintSidebar(worktrees, projects, selectedIndex, activeWorktreeId, contentHeight, focus === "sidebar", inlineEdit, prNumbers, reportedPr, attention, agentStatus, setupRunning, cloning, viewMode, archivedCount, memoryByWorktree)
@@ -186,7 +197,7 @@ export function paintFrame(opts: FrameOpts): string {
     out += moveTo(modalCursor.row, modalCursor.col) + SHOW_CURSOR
   }
 
-  return out
+  return out + SYNC_END
 }
 
 function paintSidebar(
@@ -613,7 +624,8 @@ function paintModal(
   let mw: number
   if (modal.type === "textarea") {
     const valueLines = (modal.value || modal.placeholder || "").split("\n")
-    const longest = Math.max(modal.title.length, ...valueLines.map(l => l.length), 40)
+    const footer = 42 + (modal.onSuggest ? 17 : 0) // "Ctrl+D save · … · Ctrl+G ask agent"
+    const longest = Math.max(modal.title.length, ...valueLines.map(l => l.length), (modal.loading?.length ?? 0) + 2, footer, 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else if (modal.type === "input") {
     const contentLen = Math.max(modal.value.length, modal.placeholder.length) + 2
@@ -695,7 +707,9 @@ function paintModal(
       caret = { line: valueLines.length - 1, col: modal.value === "" ? 0 : valueLines[valueLines.length - 1]!.length }
       // Footer hint
       lines.push("")
-      lines.push(DIM_FG + "Ctrl+D save · Esc cancel · Enter new line" + SGR_RESET + MODAL_BG)
+      if (modal.loading) lines.push(ACCENT + spinner() + " " + modal.loading + SGR_RESET + MODAL_BG)
+      lines.push(DIM_FG + "Ctrl+D save · Esc cancel · Enter new line" +
+        (modal.onSuggest ? " · Ctrl+G ask agent" : "") + SGR_RESET + MODAL_BG)
       break
     }
     case "select":
@@ -760,9 +774,22 @@ function paintModal(
   // background to the full modal width (otherwise the unfilled gap shows the
   // terminal content underneath and the modal looks transparent/unreadable).
   const visibleLen = (s: string): number => s.replace(/\x1b\[[0-9;]*m/g, "").length
+  // Clip to `width` visible chars, keeping SGR sequences intact, so long
+  // lines never overrun the right border on narrow terminals.
+  const clip = (s: string, width: number): string => {
+    if (visibleLen(s) <= width) return s
+    let out = ""
+    let n = 0
+    for (let i = 0; i < s.length && n < width; ) {
+      const m = /^\x1b\[[0-9;]*m/.exec(s.slice(i))
+      if (m) { out += m[0]; i += m[0].length; continue }
+      out += s[i]; i++; n++
+    }
+    return out
+  }
   for (let i = 0; i < lines.length; i++) {
     const lr = mt + 3 + i
-    const content = lines[i]!
+    const content = clip(lines[i]!, Math.max(0, mw - 4))
     const pad = Math.max(0, mw - 4 - visibleLen(content))
     out += moveTo(lr, ml) + MODAL_BORDER_FG + "│" + SGR_RESET + MODAL_BG + "  " + content + MODAL_BG + " ".repeat(pad)
     out += SGR_RESET + moveTo(lr, ml + mw - 1) + MODAL_BORDER_FG + "│" + SGR_RESET

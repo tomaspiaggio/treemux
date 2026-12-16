@@ -149,6 +149,7 @@ export const PtyServiceLive = Layer.effect(
           // Without this Codex waits for queries that can never complete.
           const terminalReplies = terminal.onData(writeToChild)
           const READ_BUF_SIZE = 65536
+          const MAX_DRAIN_PER_TICK = 4 * 1024 * 1024
           const readBuf = Buffer.alloc(READ_BUF_SIZE)
           // StringDecoder buffers incomplete UTF-8 sequences across reads.
           // Without this, multi-byte chars (─, ·, emojis) split across two
@@ -168,10 +169,12 @@ export const PtyServiceLive = Layer.effect(
                 if (n <= 0) break
                 chunks += decoder.write(readBuf.subarray(0, n) as Buffer)
                 hadData = true
-                // If we didn't fill the buffer, the kernel has no more
-                // bytes queued right now — stop draining and let the next
-                // tick pick up anything that arrives.
-                if (n < READ_BUF_SIZE) break
+                // Keep draining until EAGAIN: macOS PTYs hand out ~1KB per
+                // read regardless of buffer size, so stopping at the first
+                // short read capped throughput at ~1KB per tick and let busy
+                // agents fall behind. Cap per tick so a firehose can't starve
+                // the paint loop.
+                if (chunks.length >= MAX_DRAIN_PER_TICK) break
               } catch (e: any) {
                 if (e.code === "EIO" && exited) {
                   clearInterval(pollInterval)

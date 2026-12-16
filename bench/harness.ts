@@ -179,7 +179,10 @@ export class Bench {
       : (b: Bench) => typeof match === "string" ? b.screen().includes(match) : match.test(b.screen())
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
-      if (test(this)) return
+      // A frame is written in several chunks; require the match to survive a
+      // second read so we don't act on a half-painted (torn) frame.
+      // Skip reads while a frame is mid-flight (inside DEC 2026 sync).
+      if (this.frameComplete() && test(this)) return
       await Bun.sleep(25)
     }
     throw new Error(`waitFor(${String(match)}) timed out after ${timeoutMs}ms\n${this.dump()}`)
@@ -192,10 +195,35 @@ export class Bench {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       await Bun.sleep(25)
+      if (!this.frameComplete()) continue
       const now = this.dump()
       if (now !== last) { last = now; since = Date.now() }
       else if (Date.now() - since >= quietMs) return
     }
+  }
+
+  private inFrame = false
+  /** Number of complete frames treemux has painted. */
+  frames = 0
+
+  /** Track DEC 2026 begin/end straight from the parser. */
+  trackFrames() {
+    const p = this.handle.terminal.parser
+    const has2026 = (params: any) => Array.from({ length: params.length }, (_, i) => params.params?.[i] ?? params[i]).includes(2026)
+    p.registerCsiHandler({ prefix: "?", final: "h" }, (params) => { if (has2026(params)) this.inFrame = true; return false })
+    p.registerCsiHandler({ prefix: "?", final: "l" }, (params) => { if (has2026(params)) { this.inFrame = false; this.frames++ } return false })
+  }
+
+  /** False while treemux is between SYNC_BEGIN and SYNC_END of a frame. */
+  frameComplete(): boolean {
+    return !this.inFrame
+  }
+
+  /** Screen text once the current frame has finished painting. */
+  async frame(): Promise<string> {
+    const deadline = Date.now() + 2000
+    while (!this.frameComplete() && Date.now() < deadline) await Bun.sleep(5)
+    return this.screen()
   }
 
   resize(cols: number, rows: number) { this.handle.resize(cols, rows) }
@@ -240,6 +268,7 @@ export async function launch(opts: LaunchOptions = {}): Promise<Bench> {
     })
   }).pipe(Effect.provide(PtyServiceLive)))
   const bench = new Bench(handle, sandbox, !opts.sandbox)
+  bench.trackFrames()
   await bench.settle(200, 5000)
   return bench
 }

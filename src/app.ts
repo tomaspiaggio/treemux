@@ -23,6 +23,7 @@ import { detectEditors, openEditor, type EditorOption } from "./utils/editors.js
 import { processStartedAt, sampleMemory, type ClosedSession, type WorktreeRoots } from "./utils/memory.js"
 import type { Project, CommandType } from "./models/Config.js"
 import { WorktreeEntry } from "./models/Config.js"
+import { suggestSetup } from "./utils/setupSuggest.js"
 import {
   paintFrame,
   ALT_SCREEN_ON,
@@ -647,6 +648,7 @@ async function bootstrap(
     if (h && h.dirtyLines.size > 0) dirty = true
     // Keep painting while any setup script or clone is running so its spinner animates.
     if (setupRunning.size > 0 || cloning.size > 0) dirty = true
+    if (modal.type === "textarea" && modal.loading) dirty = true
     if (!dirty) return
     dirty = false
 
@@ -828,6 +830,7 @@ async function bootstrap(
                   title: "Setup scripts (one per line)",
                   placeholder: defaultSetupScripts.join("\n") || "pnpm i\ncp .env .env.local",
                   value: defaultSetupScripts.join("\n"),
+                  onSuggest: () => startSetupSuggest(repoPath, command as CommandType),
                   onSubmit: (setup) => {
                     modal = { type: "none" }
                     focus = "sidebar"
@@ -853,6 +856,7 @@ async function bootstrap(
                     })
                   },
                 }
+                if (defaultSetupScripts.length === 0) startSetupSuggest(repoPath, command as CommandType)
               },
             }
           },
@@ -1051,10 +1055,49 @@ async function bootstrap(
     }
   }
 
+  // Setup-script suggestions (Ctrl+G in the setup textarea, or automatically
+  // when it opens empty). The agent runs headless; its result only replaces
+  // the text if the user hasn't edited it in the meantime.
+  let suggestAbort: AbortController | null = null
+  let suggestSeq = 0
+  const cancelSetupSuggest = () => {
+    suggestAbort?.abort()
+    suggestAbort = null
+  }
+  const startSetupSuggest = (repoPath: string, command: CommandType) => {
+    if (modal.type !== "textarea") return
+    cancelSetupSuggest()
+    const ac = new AbortController()
+    suggestAbort = ac
+    const token = ++suggestSeq
+    const before = modal.value
+    const agentName = command === "claude" || command === "codex" ? command : null
+    modal = {
+      ...modal,
+      suggestToken: token,
+      loading: agentName ? `Asking ${agentName} for setup commands…` : "Detecting setup commands…",
+    }
+    markDirty()
+    suggestSetup(repoPath, command, ac.signal).then(({ commands, source }) => {
+      if (ac.signal.aborted || modal.type !== "textarea" || modal.suggestToken !== token) return
+      if (suggestAbort === ac) suggestAbort = null
+      if (modal.value !== before) {
+        modal = { ...modal, loading: undefined }
+        showToast("Kept your edits (ignored suggestion)")
+      } else {
+        modal = { ...modal, loading: undefined, value: commands.length > 0 ? commands.join("\n") : before }
+        if (commands.length === 0) showToast("No setup commands suggested")
+        else if (source === "heuristic" && agentName) showToast(`${agentName} unavailable; used lockfile detection`)
+      }
+      markDirty()
+    })
+  }
+
   const editSetupModal = (
     title: string,
     current: readonly string[],
     onSubmit: (scripts: string[]) => void,
+    project?: { repoPath: string; defaultCommand: CommandType },
   ) => {
     focus = "modal"
     modal = {
@@ -1062,6 +1105,7 @@ async function bootstrap(
       title,
       placeholder: "pnpm i\ncp .env .env.local",
       value: current.join("\n"),
+      onSuggest: project ? () => startSetupSuggest(project.repoPath, project.defaultCommand) : undefined,
       onSubmit: (text) => {
         modal = { type: "none" }
         focus = "sidebar"
@@ -1098,7 +1142,8 @@ async function bootstrap(
               projectSvc.update(project.id, { setupScript: scripts })
                 .pipe(Effect.catchAll(() => Effect.succeed(null as any)))
             ).then(() => refresh()).then(markDirty)
-          })
+          }, project)
+          if (project.setupScript.length === 0) startSetupSuggest(project.repoPath, project.defaultCommand)
         } else {
           modal = { type: "none" }
           focus = "sidebar"
@@ -1243,8 +1288,27 @@ async function bootstrap(
     if (hasOpen || hasClose) {
       str = str.replace(/\x1b\[2(00|01)~/g, "")
       if (str.length === 0) return
+      dispatchKey(str) // a paste is one unit of text, never a run of keys
+      return
     }
 
+    // The terminal gets raw chunks (the agent does its own parsing). Everywhere
+    // else, several keys can arrive in one read ("jj", "path\r" when typing
+    // fast): split them so each is handled, instead of the whole chunk being
+    // mistaken for one unknown key or one blob of text.
+    if (focus === "terminal" && modal.type === "none" && !inlineEdit) {
+      dispatchKey(str)
+      return
+    }
+    for (const key of splitKeys(str)) dispatchKey(key)
+  }
+
+  // Escape sequences (CSI incl. SGR mouse, SS3, Alt+key), runs of printable
+  // text, and single control bytes.
+  const KEY_RE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1bO.|\x1b[\s\S]?|[^\x00-\x1f\x7f\x1b]+|[\s\S]/g
+  const splitKeys = (str: string): string[] => str.match(KEY_RE) ?? []
+
+  const dispatchKey = (str: string) => {
     // A second Ctrl+C must NOT confirm — hammering Ctrl+C is exactly the habit
     // this guard exists to survive. Ignore it while any modal/edit is up.
     if (str === "\x03") {
@@ -1285,7 +1349,12 @@ async function bootstrap(
     }
 
     if (inlineEdit) { onInlineEditInput(str); return }
-    if (modal.type !== "none") { onModalInput(str); return }
+    if (modal.type !== "none") {
+      onModalInput(str)
+      // Closing/saving the setup editor abandons any in-flight suggestion.
+      if (modal.type !== "textarea") cancelSetupSuggest()
+      return
+    }
     if (focus === "terminal") { onTerminalInput(str); return }
     onSidebarInput(str)
   }
@@ -1588,6 +1657,11 @@ async function bootstrap(
     if (modal.type === "error") {
       modal = { type: "none" }
       focus = activeHandle() ? "terminal" : "sidebar"
+      return
+    }
+
+    if (modal.type === "textarea" && str === "\x07") {
+      modal.onSuggest?.()
       return
     }
 
