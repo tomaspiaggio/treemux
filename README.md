@@ -7,7 +7,7 @@ A terminal UI for managing git worktrees with a coding agent embedded in each on
 ## What it does
 
 - Each worktree = its own branch + its own directory under `~/.treemux/worktrees/<project>/<branch>/` + its own long-running PTY.
-- Default command in a new worktree is `claude --dangerously-skip-permissions`. Subsequent opens add `--continue` so the conversation resumes.
+- Default command in a new worktree is `claude --permission-mode auto`. Subsequent opens add `--continue` so the conversation resumes.
 - You can also pick Codex CLI, `opencode`, or a custom command. Codex always runs with `--dangerously-bypass-approvals-and-sandbox`, and resumes the latest conversation in the worktree when reopened.
 - Project setup scripts (e.g. `pnpm i`, `cp .env .env.local`) run automatically when a worktree is created.
 - PR detection via `gh` — if you have `gh` installed and a PR exists for the branch, its number shows in the sidebar.

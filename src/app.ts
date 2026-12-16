@@ -579,7 +579,7 @@ async function bootstrap(
       case "claude": {
         // --continue picks up the most recent conversation in the worktree
         // directory. Skip on first spawn (no session exists yet).
-        const args = ["--dangerously-skip-permissions"]
+        const args = ["--permission-mode", "auto"]
         if (resumed) args.push("--continue")
         // Tell Claude about the treemux MCP tools and when to use them.
         // --append-system-prompt applies per-invocation, so pass it every time.
