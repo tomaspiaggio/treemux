@@ -1,11 +1,14 @@
 // Red-team findings for worktree/project lifecycle + git edge cases.
-// Every test here FAILS against the current src/ and documents a real bug.
+// Each test reproduces a bug found by red-teaming (all fixed); kept as regressions.
 import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
 import { existsSync, readFileSync, renameSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { cli, Keys, launch, makeRepo, makeSandbox, withBench, type Bench, type Sandbox } from "../harness.js"
 
+// The stub echoes its (very long) argv, so the banner can scroll off; the
+// tail of the appended system prompt is a reliable "agent is up" marker.
+const AGENT_UP = /FAKE-CLAUDE ready|Do not mention these tools/
 const ROOT = join(import.meta.dir, "..", "..")
 
 function q<T>(sb: Sandbox, sql: string): T[] {
@@ -29,7 +32,7 @@ async function createViaUi(b: Bench, timeoutMs = 20000) {
   await b.send("n")
   await b.waitFor("Select project")
   await b.send(Keys.enter)
-  await b.waitFor("FAKE-CLAUDE ready", timeoutMs)
+  await b.waitFor(AGENT_UP, timeoutMs)
 }
 
 // ---------------------------------------------------------------------------
@@ -63,7 +66,7 @@ test("second instance takes over (kills) the first instance's agent even after a
       // know A's agent exists and starts a second agent in the same dir.
       const b = await launch({ sandbox: sb })
       try {
-        await b.waitFor("FAKE-CLAUDE ready", 20000)
+        await b.waitFor(AGENT_UP, 20000)
         await Bun.sleep(500)
         const pids = Bun.spawnSync(["pgrep", "-f", `${sb.bin}/claude`]).stdout.toString().trim().split("\n").filter(Boolean)
         expect(pids.length).toBe(1)
@@ -86,7 +89,7 @@ test("a hanging `git fetch` doesn't leave the worktree stuck on 'cloning…' for
       await b.waitFor("cloning")
       // A bounded fetch would give up and fall back to the local refs; 15s is
       // already very generous for "is the remote alive".
-      await b.waitFor("FAKE-CLAUDE ready", 15000)
+      await b.waitFor(AGENT_UP, 15000)
     })
   } finally {
     Bun.spawnSync(["pkill", "-f", "sleep 120; git-upload-pack"])

@@ -95,50 +95,92 @@ export const ConfigServiceLive = Layer.effect(
       })
     }
 
-    const saveConfig = (config: TreemuxConfig) => {
-      const tx = db.transaction(() => {
-        db.exec("DELETE FROM worktrees")
-        db.exec("DELETE FROM projects")
+    // Writes the config as a diff against what's in the DB: upsert every row we
+    // were given and delete only rows that are gone. A blanket
+    // `DELETE FROM worktrees` would cascade into worktree_locks (FK ON DELETE
+    // CASCADE) and silently drop every instance's locks on any config write.
+    const writeConfig = (config: TreemuxConfig) => {
+      const upsertProject = db.prepare(`
+        INSERT INTO projects (id, name, repo_path, setup_script, default_command, custom_command, pr_instructions, deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          repo_path = excluded.repo_path,
+          setup_script = excluded.setup_script,
+          default_command = excluded.default_command,
+          custom_command = excluded.custom_command,
+          pr_instructions = excluded.pr_instructions,
+          deleted_at = excluded.deleted_at,
+          updated_at = datetime('now')
+      `)
+      const upsertWorktree = db.prepare(`
+        INSERT INTO worktrees (id, project_id, branch_name, path, display_name, description, status, sort_order, branch_name_generated, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          project_id = excluded.project_id,
+          branch_name = excluded.branch_name,
+          path = excluded.path,
+          display_name = excluded.display_name,
+          description = excluded.description,
+          status = excluded.status,
+          sort_order = excluded.sort_order,
+          branch_name_generated = excluded.branch_name_generated,
+          created_at = excluded.created_at,
+          updated_at = excluded.updated_at
+      `)
+      const deleteWorktree = db.prepare("DELETE FROM worktrees WHERE id = ?")
+      const deleteProject = db.prepare("DELETE FROM projects WHERE id = ?")
 
-        const insertProject = db.prepare(`
-          INSERT INTO projects (id, name, repo_path, setup_script, default_command, custom_command, pr_instructions, deleted_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        for (const p of config.projects) {
-          insertProject.run(
-            p.id,
-            p.name,
-            p.repoPath,
-            JSON.stringify(p.setupScript),
-            p.defaultCommand,
-            p.customCommand ?? null,
-            p.prInstructions ?? null,
-            p.deletedAt ?? null
-          )
-        }
+      const keepWorktrees = new Set(config.worktrees.map((w) => w.id))
+      const keepProjects = new Set(config.projects.map((p) => p.id))
+      const existingWorktrees = db.query("SELECT id FROM worktrees").all() as { id: string }[]
+      const existingProjects = db.query("SELECT id FROM projects").all() as { id: string }[]
 
-        const insertWorktree = db.prepare(`
-          INSERT INTO worktrees (id, project_id, branch_name, path, display_name, description, status, sort_order, branch_name_generated, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        for (const w of config.worktrees) {
-          insertWorktree.run(
-            w.id,
-            w.projectId,
-            w.branchName,
-            w.path,
-            w.displayName,
-            w.description,
-            w.status,
-            w.sortOrder ?? null,
-            w.branchNameGenerated ? 1 : 0,
-            w.createdAt,
-            w.updatedAt
-          )
-        }
-      })
-      tx()
+      // Deletions first so a removed project's name is free for a new row.
+      for (const { id } of existingWorktrees) if (!keepWorktrees.has(id)) deleteWorktree.run(id)
+      for (const { id } of existingProjects) if (!keepProjects.has(id)) deleteProject.run(id)
+
+      for (const p of config.projects) {
+        upsertProject.run(
+          p.id,
+          p.name,
+          p.repoPath,
+          JSON.stringify(p.setupScript),
+          p.defaultCommand,
+          p.customCommand ?? null,
+          p.prInstructions ?? null,
+          p.deletedAt ?? null
+        )
+      }
+      for (const w of config.worktrees) {
+        upsertWorktree.run(
+          w.id,
+          w.projectId,
+          w.branchName,
+          w.path,
+          w.displayName,
+          w.description,
+          w.status,
+          w.sortOrder ?? null,
+          w.branchNameGenerated ? 1 : 0,
+          w.createdAt,
+          w.updatedAt
+        )
+      }
     }
+
+    const saveConfig = (config: TreemuxConfig) => {
+      db.transaction(() => writeConfig(config))()
+    }
+
+    // Read-modify-write in one IMMEDIATE transaction so two treemux instances
+    // (or the CLI) sharing the DB can't interleave and lose each other's writes.
+    const updateConfig = (fn: (config: TreemuxConfig) => TreemuxConfig): TreemuxConfig =>
+      db.transaction(() => {
+        const updated = fn(loadConfig())
+        writeConfig(updated)
+        return updated
+      }).immediate()
 
     const saveOrder = (orderedIds: readonly string[]) => {
       const tx = db.transaction(() => {
@@ -170,12 +212,7 @@ export const ConfigServiceLive = Layer.effect(
 
       update: (fn: (config: TreemuxConfig) => TreemuxConfig) =>
         Effect.try({
-          try: () => {
-            const current = loadConfig()
-            const updated = fn(current)
-            saveConfig(updated)
-            return updated
-          },
+          try: () => updateConfig(fn),
           catch: (e) =>
             new ConfigReadError({
               message: `Failed to update config in DB: ${e}`,
