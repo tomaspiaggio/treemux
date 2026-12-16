@@ -4,6 +4,7 @@ import { Project, type CommandType } from "../models/Config.js"
 import {
   ConfigReadError,
   ConfigWriteError,
+  GitError,
   ProjectNotFoundError,
 } from "../models/Errors.js"
 import { ConfigService } from "./ConfigService.js"
@@ -19,7 +20,7 @@ export class ProjectService extends Context.Tag("ProjectService")<
       defaultCommand?: CommandType
       customCommand?: string
       prInstructions?: string
-    }) => Effect.Effect<Project, ConfigReadError | ConfigWriteError>
+    }) => Effect.Effect<Project, ConfigReadError | ConfigWriteError | GitError>
     readonly update: (
       projectId: string,
       params: {
@@ -48,6 +49,8 @@ export const ProjectServiceLive = Layer.effect(
     return {
       add: (params) =>
         Effect.gen(function* () {
+          // Reject non-repos up front; otherwise every worktree create fails later.
+          yield* git.resolveRepoRoot(params.repoPath)
           const project = new Project({
             id: nanoid(),
             name: params.name,

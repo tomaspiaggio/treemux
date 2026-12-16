@@ -212,6 +212,12 @@ async function bootstrap(
     }
   }
 
+  const describeError = (err: unknown): string => {
+    const e = err as { message?: string; stderr?: string }
+    const stderr = e?.stderr?.trim()
+    return [e?.message ?? String(err), stderr].filter(Boolean).join("\n\n")
+  }
+
   const showErrorModal = (title: string, message: string) => {
     focus = "modal"
     modal = { type: "error", title, message }
@@ -739,7 +745,12 @@ async function bootstrap(
         worktreeSvc.create({ projectId, branchName: branch, branchNameGenerated: true })
           .pipe(
             Effect.tap((entry: WorktreeEntry) => Effect.sync(() => { newId = entry.id })),
-            Effect.catchAll(() => Effect.void),
+            Effect.catchAll((err) => Effect.sync(() => {
+              showErrorModal(
+                `Couldn't create worktree for ${project.name}`,
+                `Repo: ${project.repoPath}\n\n${describeError(err)}`,
+              )
+            })),
           )
       )
     } finally {
@@ -825,7 +836,10 @@ async function bootstrap(
                         repoPath,
                         setupScript,
                         defaultCommand: command as CommandType,
-                      }).pipe(Effect.catchAll(() => Effect.succeed(null)))
+                      }).pipe(Effect.catchAll((err) => Effect.sync(() => {
+                        showErrorModal(`Couldn't add project ${name}`, describeError(err))
+                        return null
+                      })))
                     ).then(async (project: Project | null) => {
                       if (project) {
                         await refresh()
