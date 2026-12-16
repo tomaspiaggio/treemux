@@ -64,7 +64,13 @@ export const SIDEBAR_WIDTH = 30
 
 export type ModalState =
   | { type: "none" }
-  | { type: "input"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void }
+  | {
+      type: "input"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void
+      /** Caret index into `value`; undefined means end of value. */
+      cursor?: number
+      /** Tab-completion candidates shown under the input (cleared on edit). */
+      hints?: readonly string[]
+    }
   | { type: "textarea"; title: string; placeholder: string; value: string; onSubmit: (v: string) => void }
   | { type: "select"; title: string; options: string[]; selectedIndex: number; onSelect: (v: string) => void; onDelete?: (idx: number) => void; deletableCount?: number }
   // `choice` opts into a Yes/No button row (arrow-selectable, Enter activates)
@@ -151,8 +157,11 @@ export function paintFrame(opts: FrameOpts): string {
     : null
   out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, activePr !== null)
 
+  let modalCursor: { row: number; col: number } | null = null
   if (modal.type !== "none") {
-    out += paintModal(modal, availableEditors, cols, rows)
+    const painted = paintModal(modal, availableEditors, cols, rows)
+    out += painted.out
+    modalCursor = painted.cursor
   }
 
   if (inlineEdit) {
@@ -172,11 +181,9 @@ export function paintFrame(opts: FrameOpts): string {
     if (sr <= contentHeight && sc <= cols) {
       out += moveTo(sr, sc) + SHOW_CURSOR
     }
-  } else if (modal.type === "input") {
-    const mw = Math.min(60, cols - 4)
-    const ml = Math.floor((cols - mw) / 2)
-    const mt = Math.floor(rows / 2) - 2
-    out += moveTo(mt + 3, ml + 5 + modal.value.length) + SHOW_CURSOR
+  } else if (modalCursor) {
+    // paintModal owns the modal geometry, so it reports where the caret goes.
+    out += moveTo(modalCursor.row, modalCursor.col) + SHOW_CURSOR
   }
 
   return out
@@ -569,7 +576,7 @@ function paintStatusBar(focus: string, row: number, cols: number, viewMode: "act
     out += shortcut("r", "rename") + shortcut("y", "yank path") + shortcut("d", "archive")
     out += shortcut("z", "sleep") + shortcut("a", "archived") + shortcut("s/S", "settings") + shortcut("q", "quit")
   } else if (focus === "terminal") {
-    out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR")
+    out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR") + shortcut("Shift+drag", "select")
     if (hasPr) out += shortcut("Ctrl+P", "open PR")
   }
 
@@ -591,8 +598,16 @@ function shortcut(key: string, label: string): string {
   return `${ACCENT}${SGR_BOLD}${key}${SGR_RESET}${BAR_BG}${BAR_FG} ${label}  `
 }
 
-function paintModal(modal: ModalState, editors: EditorOption[], screenCols: number, rows: number): string {
-  if (modal.type === "none") return ""
+// Max Tab-completion candidates listed under an input before "+N more".
+const MAX_HINTS = 8
+
+function paintModal(
+  modal: ModalState,
+  editors: EditorOption[],
+  screenCols: number,
+  rows: number,
+): { out: string; cursor: { row: number; col: number } | null } {
+  if (modal.type === "none") return { out: "", cursor: null }
 
   // Dynamic width — grow to fit content, up to terminal width.
   let mw: number
@@ -601,8 +616,9 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
     const longest = Math.max(modal.title.length, ...valueLines.map(l => l.length), 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else if (modal.type === "input") {
-    const contentLen = Math.max(modal.value.length, modal.placeholder.length)
-    const longest = Math.max(modal.title.length, contentLen, 40)
+    const contentLen = Math.max(modal.value.length, modal.placeholder.length) + 2
+    const hintLen = Math.max(0, ...(modal.hints ?? []).map(h => h.length + 2))
+    const longest = Math.max(modal.title.length, contentLen, hintLen, 40)
     mw = Math.min(screenCols - 4, Math.max(60, longest + 6))
   } else if (modal.type === "error") {
     const msgLines = modal.message.split("\n")
@@ -642,15 +658,31 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
 
   let title = ""
   let lines: string[] = []
+  // Caret position relative to the content area: line index + visible column.
+  let caret: { line: number; col: number } | null = null
 
   switch (modal.type) {
-    case "input":
+    case "input": {
       title = modal.title
+      // Inner width minus the "> " prompt. Long values scroll horizontally so
+      // the caret stays visible instead of the text spilling past the border.
+      const avail = Math.max(1, mw - 4 - 2 - 1)
+      const cur = Math.min(modal.cursor ?? modal.value.length, modal.value.length)
+      const start = Math.max(0, cur - avail)
+      const visible = modal.value.slice(start, start + avail)
       lines = [
-        ACCENT + "> " + SGR_RESET + MODAL_BG + modal.value +
+        ACCENT + "> " + SGR_RESET + MODAL_BG + visible +
         (!modal.value && modal.placeholder ? DIM_FG + modal.placeholder + SGR_RESET + MODAL_BG : "")
       ]
+      caret = { line: 0, col: 2 + (cur - start) }
+      const hints = modal.hints ?? []
+      if (hints.length > 0) {
+        lines.push("")
+        for (const h of hints.slice(0, MAX_HINTS)) lines.push(DIM_FG + "  " + h + SGR_RESET + MODAL_BG)
+        if (hints.length > MAX_HINTS) lines.push(DIM_FG + `  +${hints.length - MAX_HINTS} more` + SGR_RESET + MODAL_BG)
+      }
       break
+    }
     case "textarea": {
       title = modal.title
       const valueLines = modal.value === "" ? [""] : modal.value.split("\n")
@@ -660,6 +692,7 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
       } else {
         lines = valueLines.map(l => l === "" ? " " : l)
       }
+      caret = { line: valueLines.length - 1, col: modal.value === "" ? 0 : valueLines[valueLines.length - 1]!.length }
       // Footer hint
       lines.push("")
       lines.push(DIM_FG + "Ctrl+D save · Esc cancel · Enter new line" + SGR_RESET + MODAL_BG)
@@ -737,5 +770,9 @@ function paintModal(modal: ModalState, editors: EditorOption[], screenCols: numb
 
   out += moveTo(mt + mh - 1, ml) + MODAL_BORDER_FG + "╰" + "─".repeat(mw - 2) + "╯" + SGR_RESET
 
-  return out
+  // Content starts after "│" + two spaces of padding.
+  const cursor = caret
+    ? { row: mt + 3 + caret.line, col: Math.min(ml + 3 + caret.col, ml + mw - 2) }
+    : null
+  return { out, cursor }
 }

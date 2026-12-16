@@ -78,16 +78,20 @@ async function bootstrap(
   // Filesystem tab-completion: completes the common prefix of matching
   // entries in the indicated directory. Appends "/" when the unique match
   // is a directory so users can keep tabbing deeper.
-  const completePath = (input: string): string => {
-    if (!input) return input
+  const completePath = (input: string): { value: string; candidates: string[] } => {
+    const none = { value: input, candidates: [] as string[] }
+    if (!input) return none
     const lookup = expandTilde(input)
     const endsWithSlash = lookup.endsWith("/")
     const dir = endsWithSlash ? lookup : path.dirname(lookup)
     const prefix = endsWithSlash ? "" : path.basename(lookup)
     const head = endsWithSlash ? input : input.slice(0, input.length - prefix.length)
     try {
-      const entries = fs.readdirSync(dir).filter(e => e.startsWith(prefix))
-      if (entries.length === 0) return input
+      // Hide dotfiles unless the user started typing one.
+      const entries = fs.readdirSync(dir)
+        .filter(e => e.startsWith(prefix) && (prefix.startsWith(".") || !e.startsWith(".")))
+        .sort()
+      if (entries.length === 0) return none
       let common = entries[0]!
       for (const e of entries.slice(1)) {
         let i = 0
@@ -102,9 +106,13 @@ async function bootstrap(
           }
         } catch {}
       }
-      return completed
+      const isDir = (e: string) => {
+        try { return fs.statSync(path.join(dir, e)).isDirectory() } catch { return false }
+      }
+      const candidates = entries.length > 1 ? entries.map(e => isDir(e) ? e + "/" : e) : []
+      return { value: completed, candidates }
     } catch {
-      return input
+      return none
     }
   }
 
@@ -161,9 +169,6 @@ async function bootstrap(
   let lastSidebarClick: { y: number; time: number } | null = null
   let sidebarHidden = false
   let ptyPasting = false
-  // Wheel-as-arrows detector: see onTerminalInput for the rationale.
-  let pendingArrow: { dir: "up" | "down"; str: string; timer: ReturnType<typeof setTimeout> } | null = null
-  const WHEEL_WINDOW_MS = 150
   // PR detection (via `gh pr list`). null = checked, no PR; undefined = not checked yet.
   const prNumbers = new Map<string, number | null>()
   const prFetchedAt = new Map<string, number>()
@@ -621,12 +626,12 @@ async function bootstrap(
 
   let mouseModeEnabled = false
   const syncMouseMode = () => {
-    // Mouse reporting is OFF in terminal focus so the host terminal's native
-    // drag-to-select / Cmd+Click on URLs work without a modifier. The host
-    // converts the wheel into arrow-key sequences (alt-screen fallback); we
-    // detect wheel bursts in onTerminalInput and translate them to PgUp/PgDn
-    // so the embedded app (Claude) scrolls its own scrollback.
-    const shouldEnable = focus !== "terminal" || modal.type !== "none"
+    // Mouse reporting stays ON in every focus. With it off, the host turns the
+    // wheel into arrow keys in alt-screen, which are indistinguishable from
+    // real arrow presses: scrolling leaked into the agent's prompt history and
+    // held arrows got eaten as scroll. Native selection is Shift+drag
+    // (Ghostty/most terminals) or Option+drag (iTerm2).
+    const shouldEnable = true
     if (shouldEnable && !mouseModeEnabled) {
       process.stdout.write(MOUSE_ON)
       mouseModeEnabled = true
@@ -1130,7 +1135,7 @@ async function bootstrap(
 
   // SGR mouse: \x1b[<button;col;row(M|m).  M = press/motion, m = release.
   // Buttons: 0/1/2 = left/middle/right press, 64/65 = wheel up/down, 32+ = drag.
-  const MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/
+  const MOUSE_RE_G = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
   const startInlineEdit = (worktreeId: string) => {
     const wt = worktrees.find(w => w.id === worktreeId)
@@ -1159,14 +1164,31 @@ async function bootstrap(
     markDirty()
   }
 
+  // True when the embedded app asked for mouse reporting itself (DECSET
+  // 1000/1002/1003); only then do clicks/wheel get forwarded to it.
+  const childWantsMouse = (): boolean => {
+    const h = activeHandle()
+    return !!h && h.terminal.modes.mouseTrackingMode !== "none"
+  }
+
   const handleMouse = (button: number, x: number, y: number, press: boolean): "handled" | "forward" | "drop" => {
-    // Wheel events: always handled locally to scroll the terminal panel
-    if (button === 64 || button === 65) {
-      if (activeHandle() && (sidebarHidden || x > SIDEBAR_WIDTH + 1)) {
-        scrollBy(button === 64 ? 3 : -3)
-        return "handled"
+    // Modals and inline edits own the screen: don't let clicks fall through.
+    if (modal.type !== "none" || inlineEdit) return "drop"
+    const inTerminal = (sidebarHidden || x > SIDEBAR_WIDTH + 1) && y <= termRows() && !!activeHandle()
+    // Wheel: bit 64 set; low bits are the direction, 4/8/16 are modifiers.
+    if (button & 64) {
+      const dir = button & 3
+      if (dir > 1 || !inTerminal) return "drop"
+      if (childWantsMouse()) return "forward"
+      const h = activeHandle()!
+      if (h.terminal.buffer.active.type === "alternate") {
+        // Full-screen app without mouse support: emulate the host's
+        // alternate-scroll behaviour by sending arrows to it.
+        h.write((dir === 0 ? "\x1b[A" : "\x1b[B").repeat(3))
+      } else {
+        scrollBy(dir === 0 ? 3 : -3)
       }
-      return "drop"
+      return "handled"
     }
     // Sidebar clicks: single = select+open, double = rename.
     // Each worktree now spans two rows (primary + project line).
@@ -1187,9 +1209,10 @@ async function bootstrap(
       }
       return "handled"
     }
-    // Terminal area: forward to PTY with adjusted coords
-    if ((sidebarHidden || x > SIDEBAR_WIDTH + 1) && activeHandle()) {
-      return "forward"
+    if (inTerminal) {
+      // Clicking the terminal panel focuses it.
+      if (press && focus !== "terminal") { focus = "terminal"; markDirty() }
+      return childWantsMouse() ? "forward" : "drop"
     }
     return "drop"
   }
@@ -1235,22 +1258,30 @@ async function bootstrap(
       return
     }
 
-    // Mouse events: parse and dispatch
-    const m = str.match(MOUSE_RE)
-    if (m) {
-      const button = parseInt(m[1]!, 10)
-      const x = parseInt(m[2]!, 10)
-      const y = parseInt(m[3]!, 10)
-      const press = m[4] === "M"
-      const decision = handleMouse(button, x, y, press)
-      if (decision === "forward") {
-        const h = activeHandle()
-        if (h) {
-          const newX = sidebarHidden ? x : x - (SIDEBAR_WIDTH + 1)
-          h.write(`\x1b[<${button};${newX};${y}${m[4]}`)
+    // Mouse events: a fast wheel delivers many reports in one read, possibly
+    // mixed with keys. Dispatch every report; pass leftover text on in order.
+    if (str.includes("\x1b[<")) {
+      let rest = ""
+      let last = 0
+      for (const m of str.matchAll(MOUSE_RE_G)) {
+        rest += str.slice(last, m.index)
+        last = m.index! + m[0].length
+        const button = parseInt(m[1]!, 10)
+        const x = parseInt(m[2]!, 10)
+        const y = parseInt(m[3]!, 10)
+        const decision = handleMouse(button, x, y, m[4] === "M")
+        if (decision === "forward") {
+          const h = activeHandle()
+          if (h) {
+            const newX = sidebarHidden ? x : x - (SIDEBAR_WIDTH + 1)
+            h.write(`\x1b[<${button};${newX};${y}${m[4]}`)
+          }
         }
       }
-      return
+      if (last > 0) {
+        str = rest + str.slice(last)
+        if (str.length === 0) return
+      }
     }
 
     if (inlineEdit) { onInlineEditInput(str); return }
@@ -1533,77 +1564,6 @@ async function bootstrap(
     if (str === "\x1b[5;2~") { scrollBy(termRows()); return }
     if (str === "\x1b[6;2~") { scrollBy(-termRows()); return }
 
-    // Wheel-as-arrows → treemux scroll. The host terminal (Ghostty, iTerm2,
-    // etc.) in alt-screen with mouse reporting off translates mouse-wheel
-    // notches into Up/Down arrow sequences. Many embedded TUIs (including
-    // Claude Code) don't actually respond to PgUp/PgDn either, so we can't
-    // delegate scrolling to them. Instead, scroll treemux's own panel
-    // offset directly when we detect a wheel arrow burst (≥2 arrows in one
-    // chunk OR a second same-direction arrow within WHEEL_WINDOW_MS — far
-    // faster than auto-repeat at ~33ms).
-    //
-    // To avoid the first arrow of every wheel burst leaking through to the
-    // embedded app (which would briefly recall input history on every
-    // scroll), single arrows are *deferred* by WHEEL_WINDOW_MS. If a
-    // follow-up same-direction arrow arrives, the pair is treated as wheel
-    // and the deferred forward is canceled. Otherwise the held arrow is
-    // forwarded after the timeout — option-list navigation still works,
-    // just with imperceptible latency.
-    const upOnly = /^(?:\x1b\[A|\x1bOA)+$/.test(str)
-    const downOnly = /^(?:\x1b\[B|\x1bOB)+$/.test(str)
-    if (upOnly || downOnly) {
-      const dir: "up" | "down" = upOnly ? "up" : "down"
-      const arrowCount = str.length / 3
-
-      // Follow-up arrow same direction → wheel: cancel the pending forward
-      // and scroll, including the count from the pending arrow.
-      if (pendingArrow && pendingArrow.dir === dir) {
-        clearTimeout(pendingArrow.timer)
-        const pendingCount = pendingArrow.str.length / 3
-        pendingArrow = null
-        scrollBy(dir === "up" ? pendingCount + arrowCount : -(pendingCount + arrowCount))
-        return
-      }
-
-      // Multi-arrow chunk in one read → unambiguously a wheel burst.
-      if (arrowCount >= 2) {
-        scrollBy(dir === "up" ? arrowCount : -arrowCount)
-        return
-      }
-
-      // Single arrow. If there's a stale pending arrow (different
-      // direction), flush it first so its forward order is preserved.
-      if (pendingArrow) {
-        clearTimeout(pendingArrow.timer)
-        const flushed = pendingArrow
-        pendingArrow = null
-        const h = activeHandle()
-        if (h) h.write(flushed.str)
-      }
-      const capturedStr = str
-      const capturedDir = dir
-      pendingArrow = {
-        dir: capturedDir,
-        str: capturedStr,
-        timer: setTimeout(() => {
-          pendingArrow = null
-          const h2 = activeHandle()
-          if (h2) h2.write(capturedStr)
-          markDirty()
-        }, WHEEL_WINDOW_MS),
-      }
-      return
-    }
-
-    // Any non-arrow input flushes a pending arrow so its order is preserved.
-    if (pendingArrow) {
-      clearTimeout(pendingArrow.timer)
-      const flushed = pendingArrow
-      pendingArrow = null
-      const h2 = activeHandle()
-      if (h2) h2.write(flushed.str)
-    }
-
     // Any other key resets scroll to follow-tail
     if (currentScrollOffset() > 0 && str.length === 1 && str >= " ") {
       scrollToTail()
@@ -1632,32 +1592,64 @@ async function bootstrap(
     }
 
     switch (modal.type) {
-      case "input":
+      case "input": {
+        const v = modal.value
+        const cur = Math.min(modal.cursor ?? v.length, v.length)
+        const set = (value: string, cursor: number) => {
+          if (modal.type === "input") modal = { ...modal, value, cursor, hints: undefined }
+        }
+        // Word boundary for Opt+←/→/Backspace: whitespace or "/" (path segments).
+        const wordLeft = (i: number) => {
+          let j = i
+          while (j > 0 && /[\s/]/.test(v[j - 1]!)) j--
+          while (j > 0 && !/[\s/]/.test(v[j - 1]!)) j--
+          return j
+        }
+        const wordRight = (i: number) => {
+          let j = i
+          while (j < v.length && /[\s/]/.test(v[j]!)) j++
+          while (j < v.length && !/[\s/]/.test(v[j]!)) j++
+          return j
+        }
         if (str === "\r") {
-          modal.onSubmit(modal.value.trim())
-        } else if (str === "\x7f") {
-          modal = { ...modal, value: modal.value.slice(0, -1) }
+          modal.onSubmit(v.trim())
+        } else if (str === "\x7f" || str === "\b") {
+          if (cur > 0) set(v.slice(0, cur - 1) + v.slice(cur), cur - 1)
+        } else if (str === "\x1b[3~") {
+          set(v.slice(0, cur) + v.slice(cur + 1), cur)
         } else if (str === "\x15") {
-          // Cmd+Backspace: clear entire input
-          modal = { ...modal, value: "" }
-        } else if (str === "\x17") {
-          // Opt+Backspace: delete last word (or last path segment)
-          const trimmed = modal.value.replace(/[^\s/]+[\s/]*$/, "").replace(/[\s/]+$/, "")
-          modal = { ...modal, value: trimmed }
+          // Cmd+Backspace: delete to start of line
+          set(v.slice(cur), 0)
+        } else if (str === "\x17" || str === "\x1b\x7f") {
+          // Opt+Backspace: delete previous word / path segment
+          const j = wordLeft(cur)
+          set(v.slice(0, j) + v.slice(cur), j)
+        } else if (str === "\x1b[D" || str === "\x02") {
+          set(v, Math.max(0, cur - 1))
+        } else if (str === "\x1b[C" || str === "\x06") {
+          set(v, Math.min(v.length, cur + 1))
+        } else if (str === "\x1bb" || str === "\x1b[1;3D") {
+          set(v, wordLeft(cur))
+        } else if (str === "\x1bf" || str === "\x1b[1;3C") {
+          set(v, wordRight(cur))
+        } else if (str === "\x1b[H" || str === "\x1bOH" || str === "\x01" || str === "\x1b[1;9D") {
+          set(v, 0)
+        } else if (str === "\x1b[F" || str === "\x1bOF" || str === "\x05" || str === "\x1b[1;9C") {
+          set(v, v.length)
         } else if (str === "\t") {
-          // Tab complete (filesystem paths)
-          modal = { ...modal, value: completePath(modal.value) }
+          // Tab complete (filesystem paths); list candidates when ambiguous.
+          const { value, candidates } = completePath(v)
+          modal = { ...modal, value, cursor: value.length, hints: candidates.length > 0 ? candidates : undefined }
         } else if (str.startsWith("\x1b")) {
           // Unhandled escape sequence (arrows, fn keys, etc.) — ignore so
           // we don't append "[A" etc. to the value.
         } else {
           // Accept typed chars AND multi-char pastes; strip control bytes.
           const text = filterPrintable(str)
-          if (text.length > 0) {
-            modal = { ...modal, value: modal.value + text }
-          }
+          if (text.length > 0) set(v.slice(0, cur) + text + v.slice(cur), cur + text.length)
         }
         break
+      }
 
       case "textarea":
         if (str === "\x04") {
@@ -1669,7 +1661,7 @@ async function bootstrap(
         } else if (str === "\x15") {
           const idx = modal.value.lastIndexOf("\n")
           modal = { ...modal, value: idx >= 0 ? modal.value.slice(0, idx + 1) : "" }
-        } else if (str === "\x17") {
+        } else if (str === "\x17" || str === "\x1b\x7f") {
           const lastNl = modal.value.lastIndexOf("\n")
           const head = modal.value.slice(0, lastNl + 1)
           const tail = modal.value.slice(lastNl + 1)
