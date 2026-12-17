@@ -250,6 +250,11 @@ function sandboxEnv(sandbox: Sandbox, extra: Record<string, string> = {}) {
     HOME: sandbox.home,
     TREEMUX_DB_PATH: sandbox.dbPath,
     PATH: `${sandbox.bin}:${process.env.PATH}`,
+    // Tests may run from inside a treemux worktree; don't let the outer
+    // instance's identity leak in (it would trip the nested-TUI guard).
+    TREEMUX_WORKTREE_ID: "",
+    TREEMUX_TOKEN: "",
+    TREEMUX_MCP_URL: "",
     ...extra,
   } as Record<string, string>
 }

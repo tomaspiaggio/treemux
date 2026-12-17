@@ -1,6 +1,8 @@
 import { Context, Effect, Layer } from "effect"
 import { nanoid } from "nanoid"
+import { existsSync, realpathSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
+import { relative, isAbsolute } from "node:path"
 import { WorktreeEntry } from "../models/Config.js"
 import {
   ConfigReadError,
@@ -26,6 +28,26 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
       branchNameGenerated?: boolean
     }) => Effect.Effect<
       WorktreeEntry,
+      | WorktreeCreateError
+      | GitError
+      | ConfigReadError
+      | ConfigWriteError
+      | ProjectNotFoundError
+    >
+    // Agent/CLI entry point: create a worktree for `branchName`, checking out
+    // the branch if it already exists (locally or on origin) or creating it
+    // from `baseBranch` otherwise. If treemux already manages a worktree for
+    // that branch, returns it (restoring it if archived) with existed: true.
+    readonly add: (params: {
+      projectId: string
+      branchName: string
+      displayName?: string
+      baseBranch?: string
+      // undefined = auto-detect; true = the branch must already exist;
+      // false = always create a new branch.
+      existing?: boolean
+    }) => Effect.Effect<
+      AddWorktreeResult,
       | WorktreeCreateError
       | GitError
       | ConfigReadError
@@ -86,6 +108,19 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
     ) => Effect.Effect<boolean, GitError | ConfigReadError>
   }
 >() {}
+
+export interface AddWorktreeResult {
+  entry: WorktreeEntry
+  // True when treemux already had this worktree and no git work was done.
+  existed: boolean
+  // True when a new branch was created (vs. checking out an existing one).
+  branchCreated: boolean
+}
+
+const samePath = (a: string, b: string): boolean => {
+  const real = (p: string) => { try { return realpathSync(p) } catch { return p } }
+  return real(a) === real(b)
+}
 
 export const WorktreeServiceLive = Layer.effect(
   WorktreeService,
@@ -159,6 +194,89 @@ export const WorktreeServiceLive = Layer.effect(
             })
           )
           return entry
+        }),
+
+      add: (params) =>
+        Effect.gen(function* () {
+          const branch = params.branchName.trim()
+          const cfg = yield* config.load
+          const project = cfg.projects.find((p) => p.id === params.projectId)
+          if (!project || project.deletedAt) {
+            return yield* new ProjectNotFoundError({ projectId: params.projectId })
+          }
+          const fail = (message: string) =>
+            new WorktreeCreateError({ message, repoPath: project.repoPath, branch })
+          yield* git.validateBranchName(project.repoPath, branch)
+
+          const reuse = (wt: WorktreeEntry) =>
+            Effect.gen(function* () {
+              if (wt.status !== "archived") return { entry: wt, existed: true, branchCreated: false }
+              const restored = new WorktreeEntry({ ...wt, status: "active", updatedAt: new Date().toISOString() })
+              yield* config.update((c) => ({
+                ...c,
+                worktrees: c.worktrees.map((w) => (w.id === wt.id ? restored : w)),
+              }) as typeof c)
+              return { entry: restored, existed: true, branchCreated: false }
+            })
+
+          const mine = cfg.worktrees.filter((w) => w.projectId === project.id && existsSync(w.path))
+          const known = mine.find((w) => w.branchName === branch && w.status !== "archived")
+          if (known) return yield* reuse(known)
+
+          // Checked out somewhere already? git refuses a second checkout.
+          const checkedOutAt = yield* git.worktreePathForBranch(project.repoPath, branch)
+          if (checkedOutAt) {
+            const owner = mine.find((w) => samePath(w.path, checkedOutAt))
+            if (owner) return yield* reuse(owner)
+            return yield* fail(
+              `branch ${branch} is already checked out at ${checkedOutAt}, which treemux doesn't manage`,
+            )
+          }
+
+          const wtPath = paths.worktree(project.name, branch)
+          const rel = relative(paths.worktrees, wtPath)
+          if (rel.startsWith("..") || isAbsolute(rel)) {
+            return yield* fail(`branch name ${branch} would place the worktree outside ${paths.worktrees}`)
+          }
+          if (existsSync(wtPath)) {
+            return yield* fail(`${wtPath} already exists`)
+          }
+          yield* Effect.tryPromise({
+            try: () => mkdir(paths.worktrees, { recursive: true }),
+            catch: (e) => fail(`Failed to create worktrees dir: ${e}`),
+          })
+          yield* git.fetch(project.repoPath).pipe(Effect.catchAll(() => Effect.void))
+
+          const where = yield* git.branchLocation(project.repoPath, branch)
+          const exists = where.local || where.remote
+          if (params.existing === true && !exists) {
+            return yield* fail(`branch ${branch} doesn't exist locally or on origin`)
+          }
+          if (params.existing === false && exists) {
+            return yield* fail(`branch ${branch} already exists; pass existing: true (or omit it) to check it out`)
+          }
+          if (exists) {
+            yield* git.addWorktreeForBranch(project.repoPath, wtPath, branch, { remoteOnly: !where.local })
+          } else {
+            const base = params.baseBranch ?? (yield* git.resolveBaseBranch(project.repoPath))
+            yield* git.addWorktree(project.repoPath, wtPath, branch, base)
+          }
+
+          const now = new Date().toISOString()
+          const label = params.displayName?.trim()
+          const entry = new WorktreeEntry({
+            id: nanoid(),
+            projectId: project.id,
+            branchName: branch,
+            path: wtPath,
+            displayName: label && label.length > 0 ? label : branch,
+            branchNameGenerated: false,
+            status: "active",
+            createdAt: now,
+            updatedAt: now,
+          })
+          yield* config.update((c) => ({ ...c, worktrees: [entry, ...c.worktrees] }) as typeof c)
+          return { entry, existed: false, branchCreated: !exists }
         }),
 
       remove: (worktreeId) =>

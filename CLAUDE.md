@@ -20,7 +20,11 @@ bun run test:codex       # local Codex CLI + MCP + embedded-terminal smoke test;
 bun run dev project add --name <name> --repo <path> [--command claude|codex|opencode|custom] [--custom-command "cmd"] [--setup "cmd"...]
 bun run dev project list
 bun run dev project remove <id>
+bun run dev worktree add --branch <b> [--project <name>] [--display-name ..] [--base ..] [--pr N] [--command ..] [--no-setup] [--json]
+bun run dev worktree list [--project <name>] [--json]
 ```
+
+The TUI only starts with no arguments, a real TTY, and outside a treemux worktree (`TREEMUX_WORKTREE_ID` unset) — a nested instance would take over the outer instance's PTY locks and kill its sessions. Unknown args print usage and exit 2. Agents create worktrees through the `create_worktree` MCP tool (handled in `app.ts`, never moves focus) or `worktree add`; both go through `WorktreeService.add`, which checks out existing branches (local, or remote-only with `--track`) and returns the existing worktree if treemux already has one for the branch. The TUI polls a DB fingerprint every 1.5s and refreshes when worktrees/projects change from outside.
 
 Run typecheck and the regression tests before opening a PR. For Codex integration changes, also run `test:codex` with Codex CLI installed on PATH.
 
