@@ -54,6 +54,8 @@ export interface CreateWorktreeResult {
   branch: string
   displayName: string
   projectName: string
+  // The worktree this one is nested under (the caller's root), if any.
+  parentWorktreeId: string | null
   // True when treemux already had a worktree for this branch and returned it.
   alreadyExisted: boolean
   branchCreated: boolean
@@ -145,6 +147,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         "Add a new treemux worktree (a sidebar row with its own terminal), e.g. one per branch when you split work into stacked PRs — treemux tracks one PR per worktree. " +
         "If `branch` already exists locally or on origin it is checked out (`git worktree add <path> <branch>`, tracking origin for a remote-only branch); otherwise a new branch is created from `baseBranch` (default: the project's base branch). " +
         "If the branch is already checked out in a treemux worktree, that worktree is returned (alreadyExisted: true). " +
+        "The new worktree is nested under yours in the sidebar (collapsed by default) and is archived/deleted together with it. " +
         "Defaults to your own project. Runs the project's setup commands in the background. Does not start a session unless `start` is true, and never takes focus from you. " +
         "Pass `prNumber` to attach an existing PR (same as calling report_pr for the new worktree). Returns the new worktree's id, path, branch and displayName.",
       inputSchema: {

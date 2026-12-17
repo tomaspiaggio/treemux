@@ -26,6 +26,8 @@ bun run dev worktree list [--project <name>] [--json]
 
 The TUI only starts with no arguments, a real TTY, and outside a treemux worktree (`TREEMUX_WORKTREE_ID` unset) — a nested instance would take over the outer instance's PTY locks and kill its sessions. Unknown args print usage and exit 2. Agents create worktrees through the `create_worktree` MCP tool (handled in `app.ts`, never moves focus) or `worktree add`; both go through `WorktreeService.add`, which checks out existing branches (local, or remote-only with `--track`) and returns the existing worktree if treemux already has one for the branch. The TUI polls a DB fingerprint every 1.5s and refreshes when worktrees/projects change from outside.
 
+Worktrees an agent creates (MCP, or `worktree add` from inside a treemux worktree) get `parentId` = the caller's root (one level deep). `applyView`'s `nest()` groups children under their parent, collapsed unless the parent is in `expanded` (Tab/→/← in the sidebar). `WorktreeService.archive/remove/restore` cascade to children. Ctrl+P lists every PR of the session (root + children) via `sessionPrs`.
+
 Run typecheck and the regression tests before opening a PR. For Codex integration changes, also run `test:codex` with Codex CLI installed on PATH.
 
 The app stores all state under `~/.treemux/`:

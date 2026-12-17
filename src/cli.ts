@@ -30,13 +30,15 @@ Usage:
   treemux project list
   treemux project remove <id>
   treemux worktree add --branch <branch> [--project <name|id>] [--display-name <label>]
-                       [--base <ref>] [--pr <number>] [--command <cmd>] [--no-setup] [--json]
+                       [--base <ref>] [--pr <number>] [--command <cmd>]
+                       [--parent <worktree-id> | --no-parent] [--no-setup] [--json]
   treemux worktree list [--project <name|id>] [--json]
   treemux --help
 
 \`worktree add\` checks out the branch if it exists locally or on origin, otherwise
 creates it from --base (default: the project's base branch). --project defaults to
-the project of the current directory. A running TUI picks the new worktree up.`
+the project of the current directory. Run inside a treemux worktree, the new one
+nests under it (--no-parent to opt out). A running TUI picks the new worktree up.`
 
 const fail = (msg: string): true => {
   console.error(msg)
@@ -76,7 +78,7 @@ export async function handleCli(args: string[]): Promise<boolean> {
 }
 
 // Flags that never take a value, so `--no-setup feat/x` doesn't eat feat/x.
-const BOOLEAN_FLAGS = new Set(["no-setup", "json"])
+const BOOLEAN_FLAGS = new Set(["no-setup", "json", "no-parent"])
 
 function parseFlags(args: string[]): Record<string, string> {
   const flags: Record<string, string> = {}
@@ -210,7 +212,7 @@ async function runWorktreeAdd(args: string[]): Promise<boolean> {
   const flags = parseFlags(args)
   const branch = flags["branch"]
   if (!branch || branch === "true") {
-    return fail("Usage: treemux worktree add --branch <branch> [--project <name|id>] [--display-name <label>] [--base <ref>] [--pr <number>] [--command <cmd>] [--no-setup] [--json]")
+    return fail("Usage: treemux worktree add --branch <branch> [--project <name|id>] [--display-name <label>] [--base <ref>] [--pr <number>] [--command <cmd>] [--parent <id> | --no-parent] [--no-setup] [--json]")
   }
   const pr = flags["pr"] !== undefined ? Number(flags["pr"]) : undefined
   if (pr !== undefined && !(Number.isInteger(pr) && pr > 0)) return fail(`--pr must be a positive integer, got ${flags["pr"]}`)
@@ -237,6 +239,9 @@ async function runWorktreeAdd(args: string[]): Promise<boolean> {
         branchName: branch,
         displayName: flags["display-name"],
         baseBranch: flags["base"],
+        // Run from inside a treemux worktree (an agent's shell), the new
+        // worktree nests under it unless told otherwise.
+        parentId: flags["no-parent"] === "true" ? undefined : flags["parent"] ?? process.env.TREEMUX_WORKTREE_ID,
       })
       const id = res.entry.id
       if (pr !== undefined) setSetting(db, settingKeys.mcpPr(id), JSON.stringify({ number: pr }))
@@ -268,6 +273,7 @@ async function runWorktreeAdd(args: string[]): Promise<boolean> {
     branch: res.entry.branchName,
     displayName: res.entry.displayName,
     projectName: project.name,
+    parentWorktreeId: res.entry.parentId ?? null,
     alreadyExisted: res.existed,
     branchCreated: res.branchCreated,
     prNumber,
@@ -305,6 +311,7 @@ async function runWorktreeList(args: string[]): Promise<boolean> {
           branch: w.branchName,
           displayName: w.displayName,
           path: w.path,
+          parentWorktreeId: w.parentId ?? null,
           prNumber: prFrom(getSetting(db, settingKeys.mcpPr(w.id))),
         }))
     }).pipe(

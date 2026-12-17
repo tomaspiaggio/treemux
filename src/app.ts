@@ -176,7 +176,13 @@ async function bootstrap(
   let projects: Project[] = []
   let activeWorktrees: WorktreeEntry[] = []
   let archivedWorktrees: WorktreeEntry[] = []
+  // What the sidebar shows: the current view's list, with children grouped
+  // under their parent and hidden unless the parent is expanded.
   let worktrees: WorktreeEntry[] = []
+  // Parent id -> child ids for the current view (only parents that have any).
+  let childrenOf = new Map<string, string[]>()
+  // Parents whose children are shown. In-memory only: collapsed on restart.
+  const expanded = new Set<string>()
   let viewMode: "active" | "archived" = "active"
   let availableEditors: EditorOption[] = []
   let running = true
@@ -298,23 +304,69 @@ async function bootstrap(
     )
   }
 
+  // Group children under their parents. A child whose parent isn't in this
+  // list (archived on its own, or parent gone) is shown as a top-level row.
+  const nest = (list: WorktreeEntry[]): WorktreeEntry[] => {
+    const ids = new Set(list.map(w => w.id))
+    const isChild = (w: WorktreeEntry) => !!w.parentId && w.parentId !== w.id && ids.has(w.parentId)
+    childrenOf = new Map()
+    for (const w of list) {
+      if (!isChild(w)) continue
+      const kids = childrenOf.get(w.parentId!) ?? []
+      kids.push(w.id)
+      childrenOf.set(w.parentId!, kids)
+    }
+    const byId = new Map(list.map(w => [w.id, w]))
+    const out: WorktreeEntry[] = []
+    for (const w of list) {
+      if (isChild(w)) continue
+      out.push(w)
+      if (expanded.has(w.id)) for (const id of childrenOf.get(w.id) ?? []) out.push(byId.get(id)!)
+    }
+    return out
+  }
+
   const applyView = () => {
     // Keep the highlighted worktree highlighted across a re-sort.
-    const prevSelectedId = worktrees[selectedIndex]?.id
+    const prev = worktrees[selectedIndex]
     if (viewMode === "active") {
       activeWorktrees = sortByAwake(activeWorktrees)
       persistOrder()
       // In-flight clone placeholders sit on top until the real entry lands.
-      worktrees = cloningWorktrees.length > 0
-        ? [...cloningWorktrees, ...activeWorktrees]
-        : activeWorktrees
+      const nested = nest(activeWorktrees)
+      worktrees = cloningWorktrees.length > 0 ? [...cloningWorktrees, ...nested] : nested
     } else {
-      worktrees = archivedWorktrees
+      worktrees = nest(archivedWorktrees)
     }
-    const idx = prevSelectedId ? worktrees.findIndex(w => w.id === prevSelectedId) : -1
+    let idx = prev ? worktrees.findIndex(w => w.id === prev.id) : -1
+    // Selected child got folded away: land on its parent.
+    if (idx < 0 && prev?.parentId) idx = worktrees.findIndex(w => w.id === prev.parentId)
     if (idx >= 0) selectedIndex = idx
     selectedIndex = Math.min(selectedIndex, Math.max(0, worktrees.length - 1))
   }
+
+  // Tab / → / ← in the sidebar. `want` undefined toggles. On a child,
+  // collapsing folds its parent and moves the selection there.
+  const setExpanded = (want?: boolean) => {
+    const wt = worktrees[selectedIndex]
+    if (!wt) return
+    const parentId = childrenOf.has(wt.id) ? wt.id
+      : wt.parentId && childrenOf.has(wt.parentId) ? wt.parentId : null
+    if (!parentId) return
+    const open = want ?? !expanded.has(parentId)
+    if (open) {
+      if (parentId !== wt.id) return
+      expanded.add(parentId)
+    } else {
+      expanded.delete(parentId)
+    }
+    applyView()
+    if (!open) selectedIndex = Math.max(0, worktrees.findIndex(w => w.id === parentId))
+    markDirty()
+  }
+
+  const childrenIds = (id: string): string[] =>
+    [...activeWorktrees, ...archivedWorktrees].filter(w => w.parentId === id && w.id !== id).map(w => w.id)
 
   const refresh = async () => {
     projects = [...await Effect.runPromise(projectSvc.list())]
@@ -754,6 +806,9 @@ async function bootstrap(
       sidebarHidden,
       viewMode,
       archivedCount: archivedWorktrees.length,
+      childrenOf,
+      expanded,
+      sessionPrCount: activeWorktreeId ? sessionPrs(activeWorktreeId).length : 0,
       memoryByWorktree,
       memorySubprocByWorktree,
       memorySelf,
@@ -904,6 +959,7 @@ async function bootstrap(
         displayName: req.displayName,
         baseBranch: req.baseBranch,
         existing: req.existing,
+        parentId: req.callerWorktreeId,
       }).pipe(Effect.either),
     )
     if (res._tag === "Left") {
@@ -956,6 +1012,7 @@ async function bootstrap(
       branch: entry.branchName,
       displayName: entry.displayName,
       projectName: project.name,
+      parentWorktreeId: entry.parentId ?? null,
       alreadyExisted: existed,
       branchCreated,
       prNumber: prNum,
@@ -1144,22 +1201,29 @@ async function bootstrap(
   const handleArchive = () => {
     const wt = worktrees[selectedIndex]
     if (!wt) return
+    // Children go down with their parent.
+    const kids = activeWorktrees.filter(w => w.parentId === wt.id && w.id !== wt.id).map(w => w.id)
+    const doomed = [wt.id, ...kids]
     enterModal()
     modal = {
       type: "confirm",
       title: "Archive worktree",
-      message: `Archive "${wt.displayName}"? (y/n)`,
+      message: kids.length > 0
+        ? `Archive "${wt.displayName}" and its ${kids.length} child worktree${kids.length === 1 ? "" : "s"}? (y/n)`
+        : `Archive "${wt.displayName}"? (y/n)`,
       onConfirm: async () => {
         modal = { type: "none" }
         focus = "sidebar"
         await Effect.runPromise(
           Effect.gen(function* () {
-            yield* ptySvc.kill(wt.id)
-            releaseLock(wt.id)
+            for (const id of doomed) {
+              yield* ptySvc.kill(id)
+              releaseLock(id)
+            }
             yield* worktreeSvc.archive(wt.id)
           }).pipe(Effect.catchAll(() => Effect.void))
         )
-        if (activeWorktreeId === wt.id) activeWorktreeId = null
+        if (activeWorktreeId && doomed.includes(activeWorktreeId)) activeWorktreeId = null
         await refresh()
         selectedIndex = Math.max(0, Math.min(selectedIndex, worktrees.length - 1))
         if (worktrees.length > 0 && !activeWorktreeId) {
@@ -1179,20 +1243,61 @@ async function bootstrap(
   const prNumberFor = (wtId: string): number | null =>
     reportedPr.get(wtId)?.number ?? prNumbers.get(wtId) ?? null
 
-  // Open the active worktree's GitHub PR in the browser (Ctrl+P). No-op when
-  // there's no PR — the hotkey is only advertised in that case anyway.
+  // Every PR a session produced: its root worktree's own PR plus those of
+  // the child worktrees it spawned (archived ones too — their PRs may still
+  // need review). Same list from the parent or from any of its children.
+  const sessionPrs = (wtId: string): { wt: WorktreeEntry; number: number; isChild: boolean }[] => {
+    const all = [...activeWorktrees, ...archivedWorktrees]
+    const wt = all.find(w => w.id === wtId)
+    if (!wt) return []
+    const root = (wt.parentId && all.find(w => w.id === wt.parentId)) || wt
+    const members = [root, ...all.filter(w => w.parentId === root.id && w.id !== root.id)]
+    return members.flatMap(w => {
+      const n = prNumberFor(w.id)
+      return n === null ? [] : [{ wt: w, number: n, isChild: w.id !== root.id }]
+    })
+  }
+
   // `gh pr view --web` is GitHub-only and works for open/merged/closed PRs.
-  const openActivePR = () => {
-    if (!activeWorktreeId) return
-    const wt = findWorktree(activeWorktreeId)
-    if (!wt || prNumberFor(activeWorktreeId) === null) return
+  const openPrInBrowser = (wt: WorktreeEntry, number: number) => {
     try {
-      Bun.spawn(["gh", "pr", "view", wt.branchName, "--web"], {
-        cwd: wt.path,
+      Bun.spawn(["gh", "pr", "view", String(number), "--web"], {
+        cwd: fs.existsSync(wt.path) ? wt.path : undefined,
         stdout: "ignore",
         stderr: "ignore",
       })
     } catch { /* ignore */ }
+  }
+
+  // Ctrl+P: open the session's PR. With a single PR (the usual case) it opens
+  // straight away; once child worktrees have PRs too, pick one from a list
+  // labelled by worktree. No-op without PRs — the hotkey is only advertised
+  // in that case anyway.
+  const openActivePR = () => {
+    if (!activeWorktreeId) return
+    const prs = sessionPrs(activeWorktreeId)
+    if (prs.length === 0) return
+    if (prs.length === 1) { openPrInBrowser(prs[0]!.wt, prs[0]!.number); return }
+    const options = prs.map(p => {
+      const archived = p.wt.status === "archived" ? " (archived)" : ""
+      return `#${p.number}  ${p.isChild ? "└ " : ""}${p.wt.displayName}${archived}`
+    })
+    const current = prs.findIndex(p => p.wt.id === activeWorktreeId)
+    enterModal()
+    modal = {
+      type: "select",
+      title: "Session PRs — Enter opens in browser",
+      options,
+      selectedIndex: Math.max(0, current),
+      onSelect: (v) => {
+        const p = prs[options.indexOf(v)]
+        if (p) openPrInBrowser(p.wt, p.number)
+        modal = { type: "none" }
+        restoreFocus()
+        markDirty()
+      },
+    }
+    markDirty()
   }
 
   // --- Settings ---
@@ -1616,6 +1721,14 @@ async function bootstrap(
       return
     }
     activeWorktreeId = wtId
+    // Opening a folded-away child (session restore, etc.) unfolds its parent
+    // so the sidebar can show where you are.
+    if (target?.parentId && childrenOf.has(target.parentId) && !expanded.has(target.parentId)) {
+      expanded.add(target.parentId)
+      applyView()
+      const idx = worktrees.findIndex(w => w.id === wtId)
+      if (idx >= 0) selectedIndex = idx
+    }
     setSetting(SETTING_LAST_ACTIVE, wtId)
     // Opening a worktree marks it read: clear any agent attention/notification.
     if (attention.delete(wtId)) setSetting(mcpAttentionKey(wtId), "")
@@ -1658,24 +1771,29 @@ async function bootstrap(
     if (!wt) return
     const wtId = wt.id
     const displayName = wt.displayName
+    // worktreeSvc.remove takes the children with it (active or archived).
+    const kids = childrenIds(wtId)
+    const doomed = new Set([wtId, ...kids])
     enterModal()
     modal = {
       type: "confirm",
       title: "Delete permanently",
-      message: `Permanently delete "${displayName}"? This removes the git worktree and cannot be undone. (y/n)`,
+      message: `Permanently delete "${displayName}"${kids.length > 0 ? ` and its ${kids.length} child worktree${kids.length === 1 ? "" : "s"}` : ""}? This removes the git worktree${kids.length > 0 ? "s" : ""} and cannot be undone. (y/n)`,
       onConfirm: () => {
-        // Capture the entry + its position so we can restore on failure.
-        const originalActiveIdx = activeWorktrees.findIndex(w => w.id === wtId)
-        const originalArchivedIdx = archivedWorktrees.findIndex(w => w.id === wtId)
-        const original = wt
+        // Snapshot the lists so we can put everything back on failure.
+        const prevActive = activeWorktrees
+        const prevArchived = archivedWorktrees
 
         // OPTIMISTIC UI: remove from in-memory lists right now.
-        activeWorktrees = activeWorktrees.filter(w => w.id !== wtId)
-        archivedWorktrees = archivedWorktrees.filter(w => w.id !== wtId)
+        activeWorktrees = activeWorktrees.filter(w => !doomed.has(w.id))
+        archivedWorktrees = archivedWorktrees.filter(w => !doomed.has(w.id))
         applyView()
 
-        Effect.runSync(ptySvc.kill(wtId))
-        releaseLock(wtId)
+        for (const id of doomed) {
+          Effect.runSync(ptySvc.kill(id))
+          releaseLock(id)
+          if (activeWorktreeId === id) activeWorktreeId = null
+        }
 
         modal = { type: "none" }
         focus = "sidebar"
@@ -1686,16 +1804,13 @@ async function bootstrap(
         // to its original position and surface the error.
         Effect.runPromise(worktreeSvc.remove(wtId))
           .catch((err) => {
-            if (originalActiveIdx >= 0) {
-              const next = [...activeWorktrees]
-              next.splice(originalActiveIdx, 0, original)
-              activeWorktrees = next
+            // Put back whatever is still missing, in its original position.
+            const restoreInto = (prev: WorktreeEntry[], cur: WorktreeEntry[]) => {
+              const have = new Set(cur.map(w => w.id))
+              return [...prev.filter(w => doomed.has(w.id) || have.has(w.id)), ...cur.filter(w => !prev.some(p => p.id === w.id))]
             }
-            if (originalArchivedIdx >= 0) {
-              const next = [...archivedWorktrees]
-              next.splice(originalArchivedIdx, 0, original)
-              archivedWorktrees = next
-            }
+            activeWorktrees = restoreInto(prevActive, activeWorktrees)
+            archivedWorktrees = restoreInto(prevArchived, archivedWorktrees)
             applyView()
             markDirty()
             const msg = err?.message ?? String(err)
@@ -1750,6 +1865,9 @@ async function bootstrap(
         case "D":
           handlePermanentDelete()
           break
+        case "\t": setExpanded(); break
+        case "\x1b[C": case "l": setExpanded(true); break
+        case "\x1b[D": case "h": setExpanded(false); break
       }
       return
     }
@@ -1770,6 +1888,9 @@ async function bootstrap(
         }
         break
       case "n": handleNew(); break
+      case "\t": setExpanded(); break
+      case "\x1b[C": case "l": setExpanded(true); break
+      case "\x1b[D": case "h": setExpanded(false); break
       case "d": handleArchive(); break
       case "z": handleSleep(); break
       case "o": handleEditorPicker(); break
@@ -1843,7 +1964,7 @@ async function bootstrap(
     // Ctrl+P: open the PR in the browser — but only swallow it when a PR
     // actually exists, otherwise forward it to the embedded app (shell/agent
     // history). This mirrors the conditional hotkey shown in the status bar.
-    if (str === "\x10" && activeWorktreeId && prNumberFor(activeWorktreeId) !== null) {
+    if (str === "\x10" && activeWorktreeId && sessionPrs(activeWorktreeId).length > 0) {
       openActivePR()
       return
     }
