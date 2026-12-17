@@ -8,7 +8,8 @@ import { PtyService } from "./services/PtyService.js"
 import { SetupService } from "./services/SetupService.js"
 import { DatabaseService } from "./services/DatabaseService.js"
 import { McpService } from "./services/McpService.js"
-import type { McpEvent, WorktreeContext, AgentStatus } from "./mcp/tools.js"
+import type { McpEvent, WorktreeContext, AgentStatus, CreateWorktreeRequest, CreateWorktreeResult } from "./mcp/tools.js"
+import { settingKeys, isCommandType } from "./utils/settings.js"
 import { buildCreatePrPrompt } from "./mcp/tools.js"
 import { buildCodexArgs } from "./utils/codex.js"
 import type { ReportedPr } from "./renderer.js"
@@ -204,7 +205,7 @@ async function bootstrap(
   // "ready to archive, safe to delete"). "working"/"waiting" render as normal.
   // The "come here" nudge is the separate attention orb above.
   const agentStatus = new Map<string, AgentStatus>()
-  const mcpPrKey = (id: string) => `mcp_pr_${id}`
+  const mcpPrKey = settingKeys.mcpPr
   const mcpAttentionKey = (id: string) => `mcp_attention_${id}`
   const mcpNotifyKey = (id: string) => `mcp_notify_${id}`
   const mcpStatusKey = (id: string) => `mcp_status_${id}`
@@ -521,14 +522,20 @@ async function bootstrap(
       hasPR: prNum !== null,
       baseBranch: (project && baseBranches.get(project.id)) ?? "origin/main",
       branchNameIsGenerated: wt.branchNameGenerated,
-      defaultCommand: project?.defaultCommand ?? "claude",
+      defaultCommand: project ? commandFor(project, worktreeId) : "claude",
       prInstructions: project?.prInstructions,
     }
   }
 
   // Restore persisted MCP state for all known worktrees on boot.
+  const hydratedIds = new Set<string>()
   const hydrateMcpState = () => {
     for (const wt of [...activeWorktrees, ...archivedWorktrees]) {
+      // Only once per worktree: after that the in-memory maps are the source
+      // of truth (they write through). Later calls pick up worktrees added
+      // from outside (CLI / another process) along with their PR.
+      if (hydratedIds.has(wt.id)) continue
+      hydratedIds.add(wt.id)
       const prRaw = getSetting(mcpPrKey(wt.id))
       if (prRaw) {
         try {
@@ -573,9 +580,16 @@ async function bootstrap(
 
   const sessionStartedKey = (worktreeId: string) => `session_started_${worktreeId}`
 
+  // The command a worktree runs: its own override (create_worktree / CLI
+  // --command) if set, otherwise the project's default.
+  const commandFor = (p: Project, worktreeId: string): CommandType => {
+    const override = getSetting(settingKeys.worktreeCommand(worktreeId))
+    return override && isCommandType(override) ? override : p.defaultCommand
+  }
+
   const resolveCmd = (p: Project, worktreeId: string): [string, string[]] => {
     const resumed = getSetting(sessionStartedKey(worktreeId)) === "1"
-    switch (p.defaultCommand) {
+    switch (commandFor(p, worktreeId)) {
       case "claude": {
         // --continue picks up the most recent conversation in the worktree
         // directory. Skip on first spawn (no session exists yet).
@@ -616,7 +630,7 @@ async function bootstrap(
     warmBaseBranch(project.id)
 
     // Make sure this client's MCP config is in place before we launch it.
-    ensureClientConfigured(project.defaultCommand)
+    ensureClientConfigured(commandFor(project, worktreeId))
 
     const existingLock = getLock(worktreeId)
     if (existingLock && existingLock.pid !== process.pid && existingLock.pty_pid > 0) {
@@ -864,6 +878,89 @@ async function bootstrap(
             `Path: ${wtPath}\n\n${msg}`,
           )
         })
+    }
+  }
+
+  // MCP create_worktree: an agent adds a worktree (typically one per branch of
+  // a PR stack). Unlike the `n` flow this never moves selection or focus — the
+  // calling agent's terminal may be the one the user is typing into.
+  const handleCreateWorktreeRequest = async (req: CreateWorktreeRequest): Promise<CreateWorktreeResult> => {
+    const live = projects.filter(p => !p.deletedAt)
+    const caller = findWorktree(req.callerWorktreeId)
+    const project = req.projectId
+      ? live.find(p => p.id === req.projectId) ?? live.find(p => p.name === req.projectId)
+      : live.find(p => p.id === caller?.projectId)
+    if (!project) {
+      throw new Error(req.projectId
+        ? `unknown project: ${req.projectId} (known: ${live.map(p => p.name).join(", ") || "none"})`
+        : "couldn't tell which project you're in; pass projectId")
+    }
+    if (req.command && !isCommandType(req.command)) throw new Error(`unknown command: ${req.command}`)
+
+    const res = await Effect.runPromise(
+      worktreeSvc.add({
+        projectId: project.id,
+        branchName: req.branch,
+        displayName: req.displayName,
+        baseBranch: req.baseBranch,
+        existing: req.existing,
+      }).pipe(Effect.either),
+    )
+    if (res._tag === "Left") {
+      const err = res.left
+      throw Object.assign(
+        new Error(err._tag === "ProjectNotFoundError" ? `unknown project: ${err.projectId}` : err.message),
+        { stderr: "stderr" in err ? err.stderr : undefined },
+      )
+    }
+    const { entry, existed, branchCreated } = res.right
+    const wtId = entry.id
+    if (req.prNumber) handleMcpEvent({ kind: "report_pr", worktreeId: wtId, number: req.prNumber })
+    if (req.command) setSetting(settingKeys.worktreeCommand(wtId), req.command)
+
+    await refresh()
+    markDirty()
+
+    let setup: CreateWorktreeResult["setup"] = "none"
+    if (!existed && project.setupScript.length > 0) {
+      setup = "running"
+      setupRunning.add(wtId)
+      markDirty()
+      Effect.runPromise(setupSvc.runSetup(entry.path, project.setupScript))
+        .then(() => { setupRunning.delete(wtId); markDirty() })
+        .catch((err) => {
+          setupRunning.delete(wtId)
+          // A notification on the new row, not a modal: the user may be typing
+          // into another worktree and shouldn't have focus yanked away.
+          handleMcpEvent({
+            kind: "notify",
+            worktreeId: wtId,
+            level: "error",
+            message: `Setup failed: ${err?.message ?? String(err)}`,
+          })
+        })
+    } else if (existed) {
+      setup = "skipped"
+    }
+
+    let started = false
+    if (req.start) {
+      try { await spawnPty(wtId); started = !!ptySvc.get(wtId) } catch { /* reported as started: false */ }
+      if (started) { applyView(); markDirty() }
+    }
+
+    const prNum = reportedPr.get(wtId)?.number ?? prNumbers.get(wtId) ?? null
+    return {
+      worktreeId: wtId,
+      path: entry.path,
+      branch: entry.branchName,
+      displayName: entry.displayName,
+      projectName: project.name,
+      alreadyExisted: existed,
+      branchCreated,
+      prNumber: prNum,
+      setup,
+      started,
     }
   }
 
@@ -1949,6 +2046,7 @@ async function bootstrap(
   // on first spawn of each client (see ensureClientConfigured).
   mcpSvc.onEvent(handleMcpEvent)
   mcpSvc.setContextProvider(provideContext)
+  mcpSvc.setWorktreeCreator(handleCreateWorktreeRequest)
 
   // Mouse reporting is enabled lazily based on focus — see syncMouseMode.
   // We never want it on while the user is interacting with the embedded
@@ -1991,6 +2089,33 @@ async function bootstrap(
   // Background poll: re-fetch PR info every 30s so newly opened PRs show up
   // without needing a manual refresh.
   setInterval(() => { fetchAllPRs() }, 30 * 1000)
+
+  // Worktrees/projects can change behind our back: `treemux worktree add` from
+  // a shell, or another treemux instance sharing the DB. Poll a cheap
+  // fingerprint and refresh when it moves. sort_order is left out on purpose:
+  // applyView persists it on every refresh, which would loop.
+  const dbFingerprint = (): string => {
+    const w = dbSvc.db.query(
+      "SELECT group_concat(id || ':' || updated_at || ':' || status || ':' || display_name || ':' || branch_name, '|') AS f FROM (SELECT * FROM worktrees ORDER BY id)",
+    ).get() as { f: string | null } | null
+    const p = dbSvc.db.query(
+      "SELECT group_concat(id || ':' || updated_at, '|') AS f FROM (SELECT * FROM projects ORDER BY id)",
+    ).get() as { f: string | null } | null
+    return `${w?.f ?? ""}#${p?.f ?? ""}`
+  }
+  let lastFingerprint = dbFingerprint()
+  let syncing = false
+  setInterval(() => {
+    if (syncing || !running) return
+    let fp: string
+    try { fp = dbFingerprint() } catch { return }
+    if (fp === lastFingerprint) return
+    syncing = true
+    refresh()
+      .then(() => { hydrateMcpState(); lastFingerprint = dbFingerprint(); markDirty() })
+      .catch(() => {})
+      .finally(() => { syncing = false })
+  }, 1500)
 
   // Memory sampling. One `ps` call per tick aggregates each PTY's whole
   // session (agent + any spawned helpers, incl. ones reparented away and ones

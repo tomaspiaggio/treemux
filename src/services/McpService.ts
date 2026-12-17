@@ -5,9 +5,15 @@ import { nanoid } from "nanoid"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { DatabaseService } from "./DatabaseService.js"
-import { registerTools, type McpEvent, type WorktreeContext } from "../mcp/tools.js"
+import {
+  registerTools,
+  type CreateWorktreeRequest,
+  type CreateWorktreeResult,
+  type McpEvent,
+  type WorktreeContext,
+} from "../mcp/tools.js"
 
-export type { McpEvent, WorktreeContext } from "../mcp/tools.js"
+export type { CreateWorktreeRequest, CreateWorktreeResult, McpEvent, WorktreeContext } from "../mcp/tools.js"
 
 // In-process HTTP MCP server. One server per treemux process, bound to an
 // ephemeral loopback port. Each worktree gets a random token (persisted) that
@@ -25,6 +31,7 @@ export class McpService extends Context.Tag("McpService")<
     readonly tokenFor: (worktreeId: string) => string
     readonly onEvent: (handler: (e: McpEvent) => void) => void
     readonly setContextProvider: (fn: (worktreeId: string) => WorktreeContext | null) => void
+    readonly setWorktreeCreator: (fn: (req: CreateWorktreeRequest) => Promise<CreateWorktreeResult>) => void
   }
 >() {}
 
@@ -64,6 +71,7 @@ export const McpServiceLive = Layer.scoped(
 
     let eventHandler: ((e: McpEvent) => void) | null = null
     let contextProvider: ((id: string) => WorktreeContext | null) | null = null
+    let worktreeCreator: ((req: CreateWorktreeRequest) => Promise<CreateWorktreeResult>) | null = null
 
     const handlePost = async (
       req: http.IncomingMessage,
@@ -91,6 +99,7 @@ export const McpServiceLive = Layer.scoped(
         worktreeId,
         emit: (e) => eventHandler?.(e),
         getContext: (id) => contextProvider?.(id) ?? null,
+        createWorktree: worktreeCreator ?? undefined,
       })
       // Stateless: a fresh ephemeral server/transport per request, no sessions.
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
@@ -159,6 +168,9 @@ export const McpServiceLive = Layer.scoped(
       },
       setContextProvider: (fn) => {
         contextProvider = fn
+      },
+      setWorktreeCreator: (fn) => {
+        worktreeCreator = fn
       },
     }
   }),

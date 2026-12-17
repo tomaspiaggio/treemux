@@ -83,6 +83,27 @@ export class GitService extends Context.Tag("GitService")<
       branch: string,
       baseBranch: string
     ) => Effect.Effect<void, GitError>
+    // Check out an already-existing branch into a new worktree. A branch that
+    // only exists on origin gets a local tracking branch created for it.
+    readonly addWorktreeForBranch: (
+      repoPath: string,
+      destPath: string,
+      branch: string,
+      opts: { remoteOnly: boolean }
+    ) => Effect.Effect<void, GitError>
+    // Where `branch` lives: local refs/heads, origin's remote-tracking ref, both or neither.
+    readonly branchLocation: (
+      repoPath: string,
+      branch: string
+    ) => Effect.Effect<{ local: boolean; remote: boolean }, GitError>
+    // The path of the worktree (main checkout included) that has `branch`
+    // checked out, or null when no worktree has it.
+    readonly worktreePathForBranch: (
+      repoPath: string,
+      branch: string
+    ) => Effect.Effect<string | null, GitError>
+    // Fails unless `branch` is a valid branch name (git check-ref-format).
+    readonly validateBranchName: (repoPath: string, branch: string) => Effect.Effect<void, GitError>
     readonly fetch: (repoPath: string, remote?: string) => Effect.Effect<void, GitError>
     readonly removeWorktree: (
       repoPath: string,
@@ -109,6 +130,45 @@ export const GitServiceLive = Layer.succeed(GitService, {
   addWorktree: (repoPath, destPath, branch, baseBranch) =>
     runGit(["worktree", "add", "-b", branch, destPath, baseBranch], repoPath).pipe(
       Effect.asVoid
+    ),
+
+  addWorktreeForBranch: (repoPath, destPath, branch, { remoteOnly }) =>
+    runGit(
+      remoteOnly
+        ? ["worktree", "add", "--track", "-b", branch, destPath, `origin/${branch}`]
+        : ["worktree", "add", destPath, branch],
+      repoPath,
+    ).pipe(Effect.asVoid),
+
+  branchLocation: (repoPath, branch) =>
+    !existsSync(repoPath)
+      ? Effect.fail(missingRepoError(repoPath, "git rev-parse --verify"))
+      : Effect.all({
+          local: refExists(`refs/heads/${branch}`, repoPath),
+          remote: refExists(`refs/remotes/origin/${branch}`, repoPath),
+        }),
+
+  worktreePathForBranch: (repoPath, branch) =>
+    runGit(["worktree", "list", "--porcelain"], repoPath).pipe(
+      Effect.map((out) => {
+        // Records are blank-line separated: "worktree <path>\nHEAD ..\nbranch refs/heads/<b>"
+        for (const record of out.split("\n\n")) {
+          const lines = record.split("\n")
+          const wt = lines.find((l) => l.startsWith("worktree "))
+          const br = lines.find((l) => l.startsWith("branch "))
+          if (wt && br === `branch refs/heads/${branch}`) return wt.slice("worktree ".length)
+        }
+        return null
+      }),
+    ),
+
+  validateBranchName: (repoPath, branch) =>
+    (branch.startsWith("-")
+      ? Effect.fail(new GitError({ message: `invalid branch name: ${branch}`, command: "git check-ref-format", stderr: "" }))
+      : runGit(["check-ref-format", "--branch", branch], repoPath)
+    ).pipe(
+      Effect.asVoid,
+      Effect.mapError((e) => new GitError({ ...e, message: `invalid branch name: ${branch}` })),
     ),
 
   fetch: (repoPath, remote = "origin") =>

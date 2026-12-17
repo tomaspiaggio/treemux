@@ -34,13 +34,45 @@ export interface WorktreeContext {
   prInstructions?: string
 }
 
+// create_worktree: the caller asks treemux to add a worktree (usually one
+// branch of a PR stack). Handled by app.ts, which owns sidebar state.
+export interface CreateWorktreeRequest {
+  callerWorktreeId: string
+  branch: string
+  projectId?: string
+  displayName?: string
+  baseBranch?: string
+  existing?: boolean
+  prNumber?: number
+  command?: string
+  start?: boolean
+}
+
+export interface CreateWorktreeResult {
+  worktreeId: string
+  path: string
+  branch: string
+  displayName: string
+  projectName: string
+  // True when treemux already had a worktree for this branch and returned it.
+  alreadyExisted: boolean
+  branchCreated: boolean
+  prNumber: number | null
+  setup: "running" | "none" | "skipped"
+  started: boolean
+}
+
 export interface ToolDeps {
   worktreeId: string
   emit: (e: McpEvent) => void
   getContext: (worktreeId: string) => WorktreeContext | null
+  // Absent when no handler is registered (e.g. before app.ts boots); the
+  // tool then reports an error instead of hanging.
+  createWorktree?: (req: CreateWorktreeRequest) => Promise<CreateWorktreeResult>
 }
 
 const ok = () => ({ content: [{ type: "text" as const, text: "ok" }] })
+const toolError = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true })
 
 // The text injected as a user turn when the operator triggers the `create_pr`
 // prompt (the Ctrl+K hotkey, or `/mcp__treemux__create_pr` typed by hand).
@@ -81,23 +113,61 @@ export function buildCreatePrPrompt(ctx: WorktreeContext | null): string {
 // In stateless mode we build a new server per request, so `deps.worktreeId`
 // is already resolved from the request's auth token by the time we get here.
 export function registerTools(server: McpServer, deps: ToolDeps): void {
-  const { worktreeId, emit, getContext } = deps
+  const { worktreeId, emit, getContext, createWorktree } = deps
 
   server.registerTool(
     "report_pr",
     {
       title: "Report pull request",
       description:
-        "Report the pull request for this worktree's branch. Call this right after you open or update a PR so treemux can show it in the sidebar. This is authoritative and replaces treemux's own PR detection.",
+        "Report the pull request for this worktree's branch. Call this right after you open or update a PR so treemux can show it in the sidebar. This is authoritative and replaces treemux's own PR detection. " +
+        "Pass `worktreeId` to report the PR of another treemux worktree (e.g. one you made with create_worktree) instead of your own.",
       inputSchema: {
         number: z.number().int().positive(),
         url: z.string().optional(),
         state: z.enum(["open", "merged", "closed", "draft"]).optional(),
+        worktreeId: z.string().min(1).optional(),
       },
     },
-    async ({ number, url, state }) => {
-      emit({ kind: "report_pr", worktreeId, number, url, state: state as PrState | undefined })
+    async ({ number, url, state, worktreeId: target }) => {
+      const id = target ?? worktreeId
+      if (target && !getContext(target)) return toolError(`treemux has no worktree with id ${target}.`)
+      emit({ kind: "report_pr", worktreeId: id, number, url, state: state as PrState | undefined })
       return ok()
+    },
+  )
+
+  server.registerTool(
+    "create_worktree",
+    {
+      title: "Create a treemux worktree",
+      description:
+        "Add a new treemux worktree (a sidebar row with its own terminal), e.g. one per branch when you split work into stacked PRs — treemux tracks one PR per worktree. " +
+        "If `branch` already exists locally or on origin it is checked out (`git worktree add <path> <branch>`, tracking origin for a remote-only branch); otherwise a new branch is created from `baseBranch` (default: the project's base branch). " +
+        "If the branch is already checked out in a treemux worktree, that worktree is returned (alreadyExisted: true). " +
+        "Defaults to your own project. Runs the project's setup commands in the background. Does not start a session unless `start` is true, and never takes focus from you. " +
+        "Pass `prNumber` to attach an existing PR (same as calling report_pr for the new worktree). Returns the new worktree's id, path, branch and displayName.",
+      inputSchema: {
+        branch: z.string().min(1),
+        displayName: z.string().min(1).optional().describe("Short sidebar label, ~18 characters"),
+        baseBranch: z.string().min(1).optional().describe("Base for a NEW branch; ignored when the branch exists"),
+        existing: z.boolean().optional().describe("true: branch must exist; false: must be new; omit to auto-detect"),
+        prNumber: z.number().int().positive().optional(),
+        command: z.enum(["claude", "codex", "opencode", "custom"]).optional().describe("Defaults to the project's command"),
+        start: z.boolean().optional().describe("Start the agent session in the background (default false)"),
+        projectId: z.string().min(1).optional().describe("Project id or name; defaults to your worktree's project"),
+      },
+    },
+    async (input) => {
+      if (!createWorktree) return toolError("treemux isn't ready to create worktrees yet; try again in a moment.")
+      try {
+        const res = await createWorktree({ ...input, callerWorktreeId: worktreeId })
+        return { content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }] }
+      } catch (e) {
+        const err = e as { message?: string; stderr?: string }
+        const stderr = err?.stderr?.trim()
+        return toolError([err?.message ?? String(e), stderr].filter(Boolean).join("\n\n"))
+      }
     },
   )
 
