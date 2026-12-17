@@ -127,7 +127,22 @@ export interface FrameOpts {
   memorySubprocByWorktree: ReadonlyMap<string, number>
   memorySelf: number
   memoryTotal: number
+  // Parent id -> child ids, for parents in the current view that have
+  // children. Children only appear in `worktrees` when their parent is in
+  // `expanded`.
+  childrenOf?: ReadonlyMap<string, readonly string[]>
+  expanded?: ReadonlySet<string>
+  // PRs reachable with Ctrl+P from the active worktree (its session's own PR
+  // plus its child worktrees'). Falls back to the active worktree's PR.
+  sessionPrCount?: number
 }
+
+export interface SidebarTree {
+  childrenOf: ReadonlyMap<string, readonly string[]>
+  expanded: ReadonlySet<string>
+}
+
+const EMPTY_TREE: SidebarTree = { childrenOf: new Map(), expanded: new Set() }
 
 function formatMem(b: number): string {
   if (!Number.isFinite(b) || b <= 0) return ""
@@ -142,6 +157,9 @@ const spinner = (): string => SPINNER_FRAMES[Math.floor(Date.now() / 80) % SPINN
 
 export function paintFrame(opts: FrameOpts): string {
   const { worktrees, projects, selectedIndex, activeWorktreeId, focus, modal, handle, availableEditors, cols, rows, inlineEdit, prNumbers, reportedPr, attention, agentStatus, setupRunning, cloning, toast, sidebarHidden, viewMode, archivedCount, memoryByWorktree, memorySubprocByWorktree, memorySelf, memoryTotal } = opts
+  const tree: SidebarTree = opts.childrenOf
+    ? { childrenOf: opts.childrenOf, expanded: opts.expanded ?? new Set() }
+    : EMPTY_TREE
   const contentHeight = rows - 2
   // Scroll position lives in the xterm buffer (`viewportY`), not in treemux —
   // see paintTerminal. This is purely the derived "how far above the live
@@ -153,7 +171,7 @@ export function paintFrame(opts: FrameOpts): string {
   let out = SYNC_BEGIN + HIDE_CURSOR
 
   if (!sidebarHidden) {
-    out += paintSidebar(worktrees, projects, selectedIndex, activeWorktreeId, contentHeight, focus === "sidebar", inlineEdit, prNumbers, reportedPr, attention, agentStatus, setupRunning, cloning, viewMode, archivedCount, memoryByWorktree)
+    out += paintSidebar(worktrees, projects, selectedIndex, activeWorktreeId, contentHeight, focus === "sidebar", inlineEdit, prNumbers, reportedPr, attention, agentStatus, setupRunning, cloning, viewMode, archivedCount, memoryByWorktree, tree)
     for (let r = 1; r <= contentHeight; r++) {
       out += moveTo(r, SIDEBAR_WIDTH + 1) + BORDER_FG + "│" + SGR_RESET
     }
@@ -172,7 +190,7 @@ export function paintFrame(opts: FrameOpts): string {
   const activePr = activeWorktreeId
     ? reportedPr.get(activeWorktreeId)?.number ?? prNumbers.get(activeWorktreeId) ?? null
     : null
-  out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, activePr !== null)
+  out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, opts.sessionPrCount ?? (activePr !== null ? 1 : 0), tree.childrenOf.size > 0)
 
   let modalCursor: { row: number; col: number } | null = null
   if (modal.type !== "none") {
@@ -270,6 +288,7 @@ function paintSidebar(
   viewMode: "active" | "archived",
   archivedCount: number,
   memoryByWorktree: ReadonlyMap<string, number>,
+  tree: SidebarTree = EMPTY_TREE,
 ): string {
   let out = ""
 
@@ -302,7 +321,14 @@ function paintSidebar(
     if (i < worktrees.length) {
       const wt = worktrees[i]!
       const isSelected = i === selectedIndex
-      const isActive = wt.id === activeId
+      const kids = tree.childrenOf.get(wt.id)
+      const isChild = !!wt.parentId && tree.childrenOf.has(wt.parentId)
+      const collapsed = !!kids && !tree.expanded.has(wt.id)
+      // A collapsed parent stands in for its children: it reads as active when
+      // you're in one of them, and its child count turns amber when one of
+      // them is asking for you.
+      const isActive = wt.id === activeId || (collapsed && !!activeId && kids!.includes(activeId))
+      const kidsNeedAttention = collapsed && kids!.some(id => attention.has(id) && id !== activeId && agentStatus.get(id) !== "error")
       const pr = reportedPr.get(wt.id)
       const isSetupRunning = setupRunning.has(wt.id)
       const isCloning = cloning.has(wt.id)
@@ -342,7 +368,10 @@ function paintSidebar(
       if (isPrimary) {
         // Primary line: " N M name #PR                "
         const prefix = ` ${numLabel} ${marker} `
-        const displayText = editing ? inlineEdit!.value : wt.displayName
+        // Children hang off their parent with a tree glyph (dropped while
+        // renaming so the caret math in paintFrame stays prefix-based).
+        const branchGlyph = isChild && !editing ? "└ " : ""
+        const displayText = editing ? inlineEdit!.value : branchGlyph + wt.displayName
         const maxNameLen = SIDEBAR_WIDTH - prefix.length - prSuffix.length - 1
         // While renaming, show the tail of the text so the caret stays visible.
         const name = editing
@@ -368,20 +397,27 @@ function paintSidebar(
           out += SIDEBAR_BG + rpt(" ", pad) + SGR_RESET
         }
       } else {
-        // Secondary line: indented project name in dim, with memory on the right
-        const projectName = project?.name ?? ""
-        const indent = "      " // 6 spaces, aligns with name (after " N M ")
+        // Secondary line: indented project name in dim (a child shows its
+        // branch instead — the project is its parent's), then the child count
+        // for parents, and memory on the right.
+        const projectName = isChild ? wt.branchName : project?.name ?? ""
+        const indent = isChild ? "        " : "      " // aligns with name (after " N M " [+ "└ "])
         const memBytes = memoryByWorktree.get(wt.id) ?? 0
         const memStr = memBytes > 0 ? formatMem(memBytes) : ""
         const memSuffix = memStr ? ` ${memStr}` : ""
-        const maxProjLen = SIDEBAR_WIDTH - indent.length - memSuffix.length - 1
+        const kidsLabel = kids ? ` ${collapsed ? "▸" : "▾"} ${kids.length}` : ""
+        const maxProjLen = SIDEBAR_WIDTH - indent.length - kidsLabel.length - memSuffix.length - 1
         const shown = projectName.slice(0, Math.max(0, maxProjLen))
-        const pad = Math.max(0, SIDEBAR_WIDTH - indent.length - shown.length - memSuffix.length)
-        if (isSelected && focused) {
-          out += moveTo(r, 1) + SELECTED_BG + SELECTED_FG + SGR_DIM + indent + shown + rpt(" ", pad) + memSuffix + SGR_RESET
-        } else {
-          out += moveTo(r, 1) + SIDEBAR_BG + DIM_FG + SGR_DIM + indent + shown + rpt(" ", pad) + memSuffix + SGR_RESET
+        const pad = Math.max(0, SIDEBAR_WIDTH - indent.length - shown.length - kidsLabel.length - memSuffix.length)
+        const sel = isSelected && focused
+        const bg = sel ? SELECTED_BG : SIDEBAR_BG
+        const fg = sel ? SELECTED_FG : DIM_FG
+        out += moveTo(r, 1) + bg + fg + SGR_DIM + indent + shown + SGR_RESET
+        if (kidsLabel) {
+          const kidsFg = kidsNeedAttention ? ATTENTION_FG + SGR_BOLD : sel ? SELECTED_FG : ACCENT
+          out += bg + kidsFg + kidsLabel + SGR_RESET
         }
+        out += bg + fg + SGR_DIM + rpt(" ", pad) + memSuffix + SGR_RESET
       }
     } else if (i === worktrees.length && isPrimary && viewMode === "active") {
       const label = " [+ New]"
@@ -621,19 +657,24 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
   return out
 }
 
-function paintStatusBar(focus: string, row: number, cols: number, viewMode: "active" | "archived", memoryTotal: number, memorySelf: number, hasPr: boolean): string {
+function paintStatusBar(focus: string, row: number, cols: number, viewMode: "active" | "archived", memoryTotal: number, memorySelf: number, prCount: number, hasChildren = false): string {
   let out = ""
 
   if (focus === "sidebar" && viewMode === "archived") {
     out += shortcut("a/Esc", "back to active") + shortcut("u", "restore")
-    out += shortcut("D", "delete forever") + shortcut("j/k", "navigate") + shortcut("q", "quit")
+    out += shortcut("D", "delete forever") + shortcut("j/k", "navigate")
+    if (hasChildren) out += shortcut("Tab", "children")
+    out += shortcut("q", "quit")
   } else if (focus === "sidebar") {
-    out += shortcut("Enter", "open") + shortcut("1-9", "jump") + shortcut("n", "new")
+    out += shortcut("Enter", "open") + shortcut("1-9", "jump")
+    if (hasChildren) out += shortcut("Tab", "children")
+    out += shortcut("n", "new")
     out += shortcut("r", "rename") + shortcut("y", "yank path") + shortcut("d", "archive")
     out += shortcut("z", "sleep") + shortcut("a", "archived") + shortcut("s/S", "settings") + shortcut("q", "quit")
   } else if (focus === "terminal") {
     out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR") + shortcut("Shift+drag", "select")
-    if (hasPr) out += shortcut("Ctrl+P", "open PR")
+    if (prCount === 1) out += shortcut("Ctrl+P", "open PR")
+    else if (prCount > 1) out += shortcut("Ctrl+P", `PRs (${prCount})`)
   }
 
   // Right-aligned total memory readout when sidebar is hidden (terminal focus).

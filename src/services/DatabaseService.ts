@@ -81,6 +81,7 @@ export const DatabaseServiceLive = Layer.scoped(
         status TEXT NOT NULL DEFAULT 'active',
         sort_order INTEGER,
         branch_name_generated INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
@@ -100,6 +101,14 @@ export const DatabaseServiceLive = Layer.scoped(
       .get() as { n: number } | null
     if (hasSortOrderCol && hasSortOrderCol.n === 0) {
       db.exec("ALTER TABLE worktrees ADD COLUMN sort_order INTEGER")
+    }
+
+    // Migration: add parent_id (child worktrees spawned by an agent).
+    const hasParentCol = db
+      .query("SELECT COUNT(*) as n FROM pragma_table_info('worktrees') WHERE name = 'parent_id'")
+      .get() as { n: number } | null
+    if (hasParentCol && hasParentCol.n === 0) {
+      db.exec("ALTER TABLE worktrees ADD COLUMN parent_id TEXT")
     }
 
     db.exec(`

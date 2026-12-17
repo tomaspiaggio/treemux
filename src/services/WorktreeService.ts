@@ -46,6 +46,10 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
       // undefined = auto-detect; true = the branch must already exist;
       // false = always create a new branch.
       existing?: boolean
+      // Nest the new worktree under this one (resolved to its root, so
+      // nesting stays one level deep). Ignored when the worktree already
+      // existed, or when the parent is unknown / in another project.
+      parentId?: string
     }) => Effect.Effect<
       AddWorktreeResult,
       | WorktreeCreateError
@@ -54,12 +58,14 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
       | ConfigWriteError
       | ProjectNotFoundError
     >
+    // Removes the worktree and all of its children.
     readonly remove: (
       worktreeId: string
     ) => Effect.Effect<
       void,
       WorktreeDeleteError | GitError | ConfigReadError | ConfigWriteError
     >
+    // Archives the worktree and its active children.
     readonly archive: (
       worktreeId: string
     ) => Effect.Effect<
@@ -81,6 +87,7 @@ export class WorktreeService extends Context.Tag("WorktreeService")<
       WorktreeEntry,
       WorktreeDeleteError | ConfigReadError | ConfigWriteError
     >
+    // Restores the worktree and its archived children.
     readonly restore: (
       worktreeId: string
     ) => Effect.Effect<
@@ -262,6 +269,9 @@ export const WorktreeServiceLive = Layer.effect(
             yield* git.addWorktree(project.repoPath, wtPath, branch, base)
           }
 
+          const parent = params.parentId ? cfg.worktrees.find((w) => w.id === params.parentId) : undefined
+          const rootId = parent && parent.projectId === project.id ? parent.parentId ?? parent.id : undefined
+
           const now = new Date().toISOString()
           const label = params.displayName?.trim()
           const entry = new WorktreeEntry({
@@ -272,6 +282,7 @@ export const WorktreeServiceLive = Layer.effect(
             displayName: label && label.length > 0 ? label : branch,
             branchNameGenerated: false,
             status: "active",
+            parentId: rootId,
             createdAt: now,
             updatedAt: now,
           })
@@ -290,14 +301,18 @@ export const WorktreeServiceLive = Layer.effect(
             })
           }
           const project = cfg.projects.find((p) => p.id === wt.projectId)
+          const doomed = [wt, ...cfg.worktrees.filter((w) => w.parentId === worktreeId)]
           if (project) {
-            yield* git.removeWorktree(project.repoPath, wt.path).pipe(
-              Effect.catchAll(() => Effect.void)
-            )
+            for (const w of doomed) {
+              yield* git.removeWorktree(project.repoPath, w.path).pipe(
+                Effect.catchAll(() => Effect.void)
+              )
+            }
           }
+          const ids = new Set(doomed.map((w) => w.id))
           yield* config.update((c) => ({
             ...c,
-            worktrees: c.worktrees.filter((w) => w.id !== worktreeId),
+            worktrees: c.worktrees.filter((w) => !ids.has(w.id)),
           }) as typeof c)
           yield* purgeOrphanedProject(wt.projectId)
         }),
@@ -312,14 +327,15 @@ export const WorktreeServiceLive = Layer.effect(
               worktreeId,
             })
           }
-          const updated = new WorktreeEntry({
-            ...wt,
-            status: "archived",
-            updatedAt: new Date().toISOString(),
-          })
+          const now = new Date().toISOString()
+          const updated = new WorktreeEntry({ ...wt, status: "archived", updatedAt: now })
           yield* config.update((c) => ({
             ...c,
-            worktrees: c.worktrees.map((w) => (w.id === worktreeId ? updated : w)),
+            worktrees: c.worktrees.map((w) =>
+              w.id === worktreeId ? updated
+                : w.parentId === worktreeId && w.status !== "archived"
+                  ? new WorktreeEntry({ ...w, status: "archived", updatedAt: now })
+                  : w),
           }) as typeof c)
           yield* purgeOrphanedProject(wt.projectId)
           return updated
@@ -335,14 +351,18 @@ export const WorktreeServiceLive = Layer.effect(
               worktreeId,
             })
           }
-          const updated = new WorktreeEntry({
-            ...wt,
-            status: "active",
-            updatedAt: new Date().toISOString(),
-          })
+          const now = new Date().toISOString()
+          const updated = new WorktreeEntry({ ...wt, status: "active", updatedAt: now })
           yield* config.update((c) => ({
             ...c,
-            worktrees: c.worktrees.map((w) => (w.id === worktreeId ? updated : w)),
+            worktrees: c.worktrees.map((w) =>
+              w.id === worktreeId ? updated
+                // Only children archived together with the parent (archive
+                // stamps them with the same updatedAt) — ones archived on
+                // their own earlier stay archived.
+                : w.parentId === worktreeId && w.status === "archived" && w.updatedAt === wt.updatedAt
+                  ? new WorktreeEntry({ ...w, status: "active", updatedAt: now })
+                  : w),
           }) as typeof c)
           return updated
         }),

@@ -40,6 +40,11 @@ export class WorktreeEntry extends Schema.Class<WorktreeEntry>("WorktreeEntry")(
   createdAt: Schema.String,
   updatedAt: Schema.String,
   sortOrder: Schema.optional(Schema.Number),
+  // Worktree this one was spawned from (an agent's create_worktree, or
+  // `worktree add` run inside a treemux worktree). Children render nested and
+  // collapsed under their parent, and are archived/restored/deleted with it.
+  // Always points at a root — nesting is one level deep.
+  parentId: Schema.optional(Schema.String),
 }) {}
 
 export class TreemuxConfig extends Schema.Class<TreemuxConfig>("TreemuxConfig")({

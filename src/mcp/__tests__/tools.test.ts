@@ -55,7 +55,7 @@ test("create_worktree forwards the request with the caller's id and returns the 
       seen.push(req)
       return {
         worktreeId: "new", path: "/wt/new", branch: req.branch, displayName: req.displayName ?? req.branch,
-        projectName: "proj", alreadyExisted: false, branchCreated: false, prNumber: req.prNumber ?? null,
+        projectName: "proj", parentWorktreeId: "self", alreadyExisted: false, branchCreated: false, prNumber: req.prNumber ?? null,
         setup: "none", started: false,
       }
     },

@@ -43,6 +43,7 @@ interface WorktreeRow {
   status: string
   sort_order: number | null
   branch_name_generated: number
+  parent_id: string | null
   created_at: string
   updated_at: string
 }
@@ -70,6 +71,7 @@ const rowToWorktree = (row: WorktreeRow): WorktreeEntry =>
     status: row.status as "active" | "merged" | "archived",
     sortOrder: row.sort_order ?? undefined,
     branchNameGenerated: row.branch_name_generated === 1,
+    parentId: row.parent_id ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   })
@@ -114,8 +116,8 @@ export const ConfigServiceLive = Layer.effect(
           updated_at = datetime('now')
       `)
       const upsertWorktree = db.prepare(`
-        INSERT INTO worktrees (id, project_id, branch_name, path, display_name, description, status, sort_order, branch_name_generated, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO worktrees (id, project_id, branch_name, path, display_name, description, status, sort_order, branch_name_generated, parent_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           project_id = excluded.project_id,
           branch_name = excluded.branch_name,
@@ -125,6 +127,7 @@ export const ConfigServiceLive = Layer.effect(
           status = excluded.status,
           sort_order = excluded.sort_order,
           branch_name_generated = excluded.branch_name_generated,
+          parent_id = excluded.parent_id,
           created_at = excluded.created_at,
           updated_at = excluded.updated_at
       `)
@@ -163,6 +166,7 @@ export const ConfigServiceLive = Layer.effect(
           w.status,
           w.sortOrder ?? null,
           w.branchNameGenerated ? 1 : 0,
+          w.parentId ?? null,
           w.createdAt,
           w.updatedAt
         )
