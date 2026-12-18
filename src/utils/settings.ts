@@ -7,6 +7,8 @@ import { CommandType } from "../models/Config.js"
 export const settingKeys = {
   // Authoritative PR reported by an agent (or `worktree add --pr`): JSON {number, url?, state?}.
   mcpPr: (worktreeId: string) => `mcp_pr_${worktreeId}`,
+  // PR number the user dismissed from the PR panel; the gh poll ignores it.
+  dismissedPr: (worktreeId: string) => `pr_dismissed_${worktreeId}`,
   // Per-worktree override of the project's default command.
   worktreeCommand: (worktreeId: string) => `worktree_command_${worktreeId}`,
 } as const

@@ -48,14 +48,29 @@ test("create_worktree from an agent adds sidebar rows with PRs; the caller keeps
       await b.type("mk\r")
       await b.waitFor("MADE-ALL", 20000)
 
-      // Ctrl+P from the caller's terminal lists every PR the session made,
-      // labelled by worktree. Esc closes it without opening anything.
+      // Ctrl+P from the caller's terminal opens the session panel: every
+      // worktree of the session with its PR. Esc closes it.
       await b.waitFor((x) => x.screen().includes("PRs (4)"), 10000)
       await b.send(Keys.ctrl("p"))
-      await b.waitFor("Session PRs", 5000)
-      for (let i = 1; i <= 4; i++) expect(b.screen()).toContain(`#${377 + i}  └ stack ${i}`)
+      await b.waitFor("Session worktrees & PRs", 5000)
+      for (let i = 1; i <= 4; i++) expect(b.screen()).toMatch(new RegExp(`#${377 + i}\\s+\\S+\\s+└ stack ${i}`))
+      expect(b.screen()).toMatch(/—\s+no PR/)
+      expect(b.screen()).toContain("y copy path · d remove PR")
       await b.send(Keys.esc)
-      await b.waitFor((x) => !x.screen().includes("Session PRs"), 5000)
+      await b.waitFor((x) => !x.screen().includes("Session worktrees"), 5000)
+
+      // d dismisses a stale PR (locally); y copies the worktree path and closes.
+      await b.send(Keys.ctrl("p"))
+      await b.waitFor("Session worktrees & PRs", 5000)
+      for (let i = 0; i < 4; i++) await b.send("j") // children list newest-first; stack 1 is last
+      await b.send("d")
+      await b.waitFor("Remove PR from list", 5000)
+      await b.send("y")
+      await b.waitFor((x) => x.screen().includes("Removed #378") && /—\s+no PR\s+└ stack 1/.test(x.screen()), 5000)
+      await b.waitFor((x) => x.screen().includes("PRs (3)") || x.screen().includes("Session worktrees"), 5000)
+      await b.send("y")
+      await b.waitFor((x) => x.screen().includes("Copied ") && !x.screen().includes("Session worktrees"), 5000)
+      await b.waitFor((x) => x.screen().includes("PRs (3)"), 10000)
 
       // Bring the sidebar back (Ctrl+B from terminal focus). The new rows are
       // children of the caller: collapsed under it behind a count.
@@ -65,7 +80,7 @@ test("create_worktree from an agent adds sidebar rows with PRs; the caller keeps
 
       // Tab unfolds them; ← folds them back.
       await b.send(Keys.tab)
-      await b.waitFor((x) => [378, 379, 380, 381].every((n) => x.screen().includes(`#${n}`)), 10000)
+      await b.waitFor((x) => [379, 380, 381].every((n) => x.screen().includes(`#${n}`)), 10000)
       const screen = b.screen()
       for (let i = 1; i <= 4; i++) expect(screen).toContain(`└ stack ${i}`)
       expect(screen).toContain("▾ 4")
@@ -83,7 +98,7 @@ test("create_worktree from an agent adds sidebar rows with PRs; the caller keeps
       // The PRs were persisted for each new worktree, not just painted.
       const list = JSON.parse(cli(sb, "worktree", "list", "--json").stdout) as { branch: string; prNumber: number | null }[]
       expect(list.filter((w) => w.branch.startsWith("stack/")).map((w) => [w.branch, w.prNumber]).sort())
-        .toEqual([["stack/1", 378], ["stack/2", 379], ["stack/3", 380], ["stack/4", 381]])
+        .toEqual([["stack/1", null], ["stack/2", 379], ["stack/3", 380], ["stack/4", 381]])
       const parent = (list as { branch: string; worktreeId: string; parentWorktreeId: string | null }[])
         .find((w) => !w.branch.startsWith("stack/"))!
       expect(list.filter((w) => w.branch.startsWith("stack/")).every((w) => (w as { parentWorktreeId?: string }).parentWorktreeId === parent.worktreeId)).toBe(true)
