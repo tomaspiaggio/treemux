@@ -89,7 +89,14 @@ export type ModalState =
       loading?: string
       suggestToken?: number
     }
-  | { type: "select"; title: string; options: string[]; selectedIndex: number; onSelect: (v: string) => void; onDelete?: (idx: number) => void; deletableCount?: number }
+  | {
+      type: "select"; title: string; options: string[]; selectedIndex: number; onSelect: (v: string) => void
+      onDelete?: (idx: number) => void; deletableCount?: number
+      /** Identifies a specific picker so async updates can find it. */
+      id?: string
+      /** Extra single-key actions on the selected row, listed in the footer. */
+      keys?: readonly { key: string; label: string; run: (idx: number) => void }[]
+    }
   // `choice` opts into a Yes/No button row (arrow-selectable, Enter activates)
   // instead of the bare y/n prompt — use it when the default should be "don't".
   | { type: "confirm"; title: string; message: string; onConfirm: () => void; onCancel?: () => void; choice?: "yes" | "no" }
@@ -135,6 +142,8 @@ export interface FrameOpts {
   // PRs reachable with Ctrl+P from the active worktree (its session's own PR
   // plus its child worktrees'). Falls back to the active worktree's PR.
   sessionPrCount?: number
+  // Ctrl+P opens the session panel (PRs or child worktrees exist).
+  sessionPanel?: boolean
 }
 
 export interface SidebarTree {
@@ -190,7 +199,7 @@ export function paintFrame(opts: FrameOpts): string {
   const activePr = activeWorktreeId
     ? reportedPr.get(activeWorktreeId)?.number ?? prNumbers.get(activeWorktreeId) ?? null
     : null
-  out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, opts.sessionPrCount ?? (activePr !== null ? 1 : 0), tree.childrenOf.size > 0)
+  out += paintStatusBar(focus, rows, cols, viewMode, sidebarHidden ? memoryTotal : 0, sidebarHidden ? memorySelf : 0, opts.sessionPrCount ?? (activePr !== null ? 1 : 0), tree.childrenOf.size > 0, opts.sessionPanel ?? false)
 
   let modalCursor: { row: number; col: number } | null = null
   if (modal.type !== "none") {
@@ -657,7 +666,7 @@ function paintDetailBar(wt: WorktreeEntry | undefined, project: Project | undefi
   return out
 }
 
-function paintStatusBar(focus: string, row: number, cols: number, viewMode: "active" | "archived", memoryTotal: number, memorySelf: number, prCount: number, hasChildren = false): string {
+function paintStatusBar(focus: string, row: number, cols: number, viewMode: "active" | "archived", memoryTotal: number, memorySelf: number, prCount: number, hasChildren = false, sessionPanel = false): string {
   let out = ""
 
   if (focus === "sidebar" && viewMode === "archived") {
@@ -673,8 +682,9 @@ function paintStatusBar(focus: string, row: number, cols: number, viewMode: "act
     out += shortcut("z", "sleep") + shortcut("a", "archived") + shortcut("s/S", "settings") + shortcut("q", "quit")
   } else if (focus === "terminal") {
     out += shortcut("Ctrl+B", "sidebar / fullscreen") + shortcut("F1-F9", "jump") + shortcut("Ctrl+O", "editor") + shortcut("Ctrl+K", "draft PR") + shortcut("Shift+drag", "select")
-    if (prCount === 1) out += shortcut("Ctrl+P", "open PR")
+    if (prCount === 1) out += shortcut("Ctrl+P", "PR")
     else if (prCount > 1) out += shortcut("Ctrl+P", `PRs (${prCount})`)
+    else if (sessionPanel) out += shortcut("Ctrl+P", "session")
   }
 
   // Right-aligned total memory readout when sidebar is hidden (terminal focus).
@@ -820,7 +830,10 @@ function paintModal(
           ? SELECTED_BG + SELECTED_FG + SGR_BOLD + " " + o + " " + SGR_RESET + MODAL_BG
           : " " + o
       )
-      if (modal.onDelete) {
+      if (modal.keys?.length) {
+        lines.push("")
+        lines.push(DIM_FG + ["Enter open", ...modal.keys.map(k => `${k.key} ${k.label}`), "Esc close"].join(" · ") + SGR_RESET + MODAL_BG)
+      } else if (modal.onDelete) {
         lines.push("")
         lines.push(DIM_FG + "Enter select · d delete · Esc cancel" + SGR_RESET + MODAL_BG)
       }
@@ -862,7 +875,7 @@ function paintModal(
   // lines (key hints) always stay; the rest scrolls to keep the selection or
   // caret visible.
   const footerCount =
-    modal.type === "select" ? (modal.onDelete ? 2 : 0)
+    modal.type === "select" ? (modal.onDelete || modal.keys?.length ? 2 : 0)
     : modal.type === "textarea" ? (modal.loading ? 3 : 2)
     : modal.type === "error" ? 2
     : modal.type === "confirm" && modal.choice ? 4

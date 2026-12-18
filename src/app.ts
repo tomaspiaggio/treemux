@@ -212,6 +212,13 @@ async function bootstrap(
   // The "come here" nudge is the separate attention orb above.
   const agentStatus = new Map<string, AgentStatus>()
   const mcpPrKey = settingKeys.mcpPr
+  // PR the user dismissed from the Ctrl+P panel (stale / wrong PR). The gh
+  // poll ignores that number; a new report_pr for it un-dismisses.
+  const dismissedPr = new Map<string, number>()
+  // Live PR details for the Ctrl+P panel, fetched when it opens.
+  type PrDetails = { state: string; isDraft: boolean; title: string; at: number }
+  const prDetails = new Map<number, PrDetails>()
+  const PR_DETAILS_TTL_MS = 60 * 1000
   const mcpAttentionKey = (id: string) => `mcp_attention_${id}`
   const mcpNotifyKey = (id: string) => `mcp_notify_${id}`
   const mcpStatusKey = (id: string) => `mcp_status_${id}`
@@ -441,7 +448,8 @@ async function bootstrap(
         return
       }
       const arr = JSON.parse(stdout) as { number: number }[]
-      const num = arr[0]?.number ?? null
+      const found = arr[0]?.number ?? null
+      const num = found !== null && dismissedPr.get(wt.id) === found ? null : found
       if (prNumbers.get(wt.id) !== num) {
         prNumbers.set(wt.id, num)
         markDirty()
@@ -493,6 +501,10 @@ async function bootstrap(
     switch (e.kind) {
       case "report_pr": {
         reportedPr.set(e.worktreeId, { number: e.number, state: e.state })
+        if (dismissedPr.get(e.worktreeId) === e.number) {
+          dismissedPr.delete(e.worktreeId)
+          dbSvc.db.query("DELETE FROM app_settings WHERE key = ?").run(settingKeys.dismissedPr(e.worktreeId))
+        }
         setSetting(mcpPrKey(e.worktreeId), JSON.stringify({ number: e.number, url: e.url, state: e.state }))
         markDirty()
         break
@@ -595,6 +607,8 @@ async function bootstrap(
           if (p?.number) reportedPr.set(wt.id, { number: p.number, state: p.state })
         } catch { /* ignore */ }
       }
+      const dismissedRaw = getSetting(settingKeys.dismissedPr(wt.id))
+      if (dismissedRaw && Number(dismissedRaw) > 0) dismissedPr.set(wt.id, Number(dismissedRaw))
       const atRaw = getSetting(mcpAttentionKey(wt.id))
       if (atRaw) {
         try {
@@ -809,6 +823,7 @@ async function bootstrap(
       childrenOf,
       expanded,
       sessionPrCount: activeWorktreeId ? sessionPrs(activeWorktreeId).length : 0,
+      sessionPanel: activeWorktreeId ? hasSessionPanel(activeWorktreeId) : false,
       memoryByWorktree,
       memorySubprocByWorktree,
       memorySelf,
@@ -1243,61 +1258,176 @@ async function bootstrap(
   const prNumberFor = (wtId: string): number | null =>
     reportedPr.get(wtId)?.number ?? prNumbers.get(wtId) ?? null
 
-  // Every PR a session produced: its root worktree's own PR plus those of
-  // the child worktrees it spawned (archived ones too — their PRs may still
-  // need review). Same list from the parent or from any of its children.
-  const sessionPrs = (wtId: string): { wt: WorktreeEntry; number: number; isChild: boolean }[] => {
+  // A session: its root worktree plus the child worktrees it spawned
+  // (archived ones too — their PRs may still need review). Same list from
+  // the parent or from any of its children.
+  const sessionMembers = (wtId: string): { wt: WorktreeEntry; isChild: boolean }[] => {
     const all = [...activeWorktrees, ...archivedWorktrees]
     const wt = all.find(w => w.id === wtId)
     if (!wt) return []
     const root = (wt.parentId && all.find(w => w.id === wt.parentId)) || wt
-    const members = [root, ...all.filter(w => w.parentId === root.id && w.id !== root.id)]
-    return members.flatMap(w => {
-      const n = prNumberFor(w.id)
-      return n === null ? [] : [{ wt: w, number: n, isChild: w.id !== root.id }]
-    })
+    return [root, ...all.filter(w => w.parentId === root.id && w.id !== root.id)]
+      .map(w => ({ wt: w, isChild: w.id !== root.id }))
   }
+
+  // Every PR a session produced.
+  const sessionPrs = (wtId: string): { wt: WorktreeEntry; number: number; isChild: boolean }[] =>
+    sessionMembers(wtId).flatMap(m => {
+      const n = prNumberFor(m.wt.id)
+      return n === null ? [] : [{ ...m, number: n }]
+    })
+
+  // `gh pr view` runs from the worktree dir; archived/missing dirs fall back
+  // to the process cwd (gh then may not know the repo — best effort).
+  const ghCwd = (wt: WorktreeEntry) => (wt.path && fs.existsSync(wt.path) ? wt.path : undefined)
 
   // `gh pr view --web` is GitHub-only and works for open/merged/closed PRs.
   const openPrInBrowser = (wt: WorktreeEntry, number: number) => {
     try {
       Bun.spawn(["gh", "pr", "view", String(number), "--web"], {
-        cwd: fs.existsSync(wt.path) ? wt.path : undefined,
+        cwd: ghCwd(wt),
         stdout: "ignore",
         stderr: "ignore",
       })
     } catch { /* ignore */ }
   }
 
-  // Ctrl+P: open the session's PR. With a single PR (the usual case) it opens
-  // straight away; once child worktrees have PRs too, pick one from a list
-  // labelled by worktree. No-op without PRs — the hotkey is only advertised
-  // in that case anyway.
+  // Fetch state/title for the panel. Resolves quietly on any failure.
+  const fetchPrDetails = async (wt: WorktreeEntry, number: number): Promise<void> => {
+    const cached = prDetails.get(number)
+    if (cached && Date.now() - cached.at < PR_DETAILS_TTL_MS) return
+    if (!(await checkGhAvailable())) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const proc = Bun.spawn(["gh", "pr", "view", String(number), "--json", "state,isDraft,title"], {
+        cwd: ghCwd(wt),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+      })
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(null) }, GH_TIMEOUT_MS)
+      })
+      const result = await Promise.race([
+        Promise.all([new Response(proc.stdout).text(), proc.exited]),
+        timedOut,
+      ])
+      if (!result || result[1] !== 0) return
+      const d = JSON.parse(result[0]) as { state?: string; isDraft?: boolean; title?: string }
+      prDetails.set(number, { state: d.state ?? "", isDraft: !!d.isDraft, title: d.title ?? "", at: Date.now() })
+    } catch {
+      /* ignore */
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  const prStateLabel = (wtId: string, number: number): string => {
+    const d = prDetails.get(number)
+    const raw = d ? (d.isDraft && d.state === "OPEN" ? "draft" : d.state) : (reportedPr.get(wtId)?.state ?? "")
+    return (raw || "…").toLowerCase()
+  }
+
+  // Forget a stale/wrong PR for a worktree. Local only — the PR itself is
+  // untouched on GitHub. Sticks across restarts and gh polls.
+  const dismissPr = (wtId: string, number: number) => {
+    dismissedPr.set(wtId, number)
+    setSetting(settingKeys.dismissedPr(wtId), String(number))
+    reportedPr.delete(wtId)
+    dbSvc.db.query("DELETE FROM app_settings WHERE key = ?").run(mcpPrKey(wtId))
+    prNumbers.set(wtId, null)
+    prFetchedAt.set(wtId, Date.now())
+  }
+
+  const SESSION_PANEL_ID = "session-prs"
+  const hasSessionPanel = (wtId: string) =>
+    sessionPrs(wtId).length > 0 || sessionMembers(wtId).length > 1
+
+  // Ctrl+P: the session panel — every worktree of the session with its PR
+  // (number, live state, title). Enter opens the PR, y copies the worktree
+  // path, d dismisses a stale PR from treemux.
   const openActivePR = () => {
     if (!activeWorktreeId) return
-    const prs = sessionPrs(activeWorktreeId)
-    if (prs.length === 0) return
-    if (prs.length === 1) { openPrInBrowser(prs[0]!.wt, prs[0]!.number); return }
-    const options = prs.map(p => {
-      const archived = p.wt.status === "archived" ? " (archived)" : ""
-      return `#${p.number}  ${p.isChild ? "└ " : ""}${p.wt.displayName}${archived}`
-    })
-    const current = prs.findIndex(p => p.wt.id === activeWorktreeId)
-    enterModal()
-    modal = {
-      type: "select",
-      title: "Session PRs — Enter opens in browser",
-      options,
-      selectedIndex: Math.max(0, current),
-      onSelect: (v) => {
-        const p = prs[options.indexOf(v)]
-        if (p) openPrInBrowser(p.wt, p.number)
-        modal = { type: "none" }
-        restoreFocus()
+    const anchorId = activeWorktreeId
+    const build = (selectedIndex: number): ModalState | null => {
+      const members = sessionMembers(anchorId)
+      if (members.length === 0) return null
+      const rows = members.map(m => ({ ...m, number: prNumberFor(m.wt.id) }))
+      const numW = Math.max(2, ...rows.map(r => (r.number === null ? 1 : String(r.number).length + 1)))
+      const options = rows.map(r => {
+        const num = (r.number === null ? "—" : `#${r.number}`).padEnd(numW)
+        const state = (r.number === null ? "no PR" : prStateLabel(r.wt.id, r.number)).padEnd(6)
+        const name = `${r.isChild ? "└ " : ""}${r.wt.displayName}${r.wt.status === "archived" ? " (archived)" : ""}`
+        const title = r.number !== null ? prDetails.get(r.number)?.title ?? "" : ""
+        const shortTitle = title.length > 48 ? title.slice(0, 47) + "…" : title
+        return `${num}  ${state}  ${name}${shortTitle ? "  · " + shortTitle : ""}`
+      })
+      const close = () => { modal = { type: "none" }; restoreFocus(); markDirty() }
+      const refresh = (idx: number) => {
+        const next = build(Math.min(idx, rows.length - 1))
+        if (next) modal = next
+        else close()
         markDirty()
-      },
+      }
+      return {
+        type: "select",
+        id: SESSION_PANEL_ID,
+        title: "Session worktrees & PRs",
+        options,
+        selectedIndex: Math.max(0, Math.min(selectedIndex, options.length - 1)),
+        onSelect: (v) => {
+          const r = rows[options.indexOf(v)]
+          if (!r) return
+          if (r.number === null) { showToast("No PR for this worktree"); return }
+          openPrInBrowser(r.wt, r.number)
+          close()
+        },
+        keys: [
+          { key: "y", label: "copy path", run: (idx) => {
+            const r = rows[idx]
+            if (!r) return
+            copyToClipboard(r.wt.path)
+            close()
+            showToast(`Copied ${r.wt.path}`)
+          } },
+          { key: "d", label: "remove PR", run: (idx) => {
+            const r = rows[idx]
+            if (!r || r.number === null) return
+            const number = r.number
+            const back = () => { refresh(idx) }
+            modal = {
+              type: "confirm",
+              title: "Remove PR from list",
+              message: `Remove #${number} (${r.wt.displayName}) from treemux? The PR on GitHub is not touched.`,
+              choice: "no",
+              onConfirm: () => {
+                dismissPr(r.wt.id, number)
+                showToast(`Removed #${number} from ${r.wt.displayName}`)
+                back()
+              },
+              onCancel: back,
+            }
+            markDirty()
+          } },
+        ],
+      }
     }
+    const members = sessionMembers(anchorId)
+    const first = build(Math.max(0, members.findIndex(m => m.wt.id === anchorId)))
+    if (!first) return
+    enterModal()
+    modal = first
     markDirty()
+    // Fill in live state/titles as they arrive.
+    for (const p of sessionPrs(anchorId)) {
+      void fetchPrDetails(p.wt, p.number).then(() => {
+        if (modal.type === "select" && modal.id === SESSION_PANEL_ID) {
+          const next = build(modal.selectedIndex)
+          if (next) { modal = next; markDirty() }
+        }
+      })
+    }
   }
 
   // --- Settings ---
@@ -1961,10 +2091,10 @@ async function bootstrap(
       return
     }
     if (str === "\x0f") { handleEditorPicker(); return }
-    // Ctrl+P: open the PR in the browser — but only swallow it when a PR
-    // actually exists, otherwise forward it to the embedded app (shell/agent
-    // history). This mirrors the conditional hotkey shown in the status bar.
-    if (str === "\x10" && activeWorktreeId && sessionPrs(activeWorktreeId).length > 0) {
+    // Ctrl+P: session panel — only swallowed when there's something to show
+    // (a PR, or child worktrees), otherwise forwarded to the embedded app
+    // (shell/agent history). Mirrors the conditional hotkey in the status bar.
+    if (str === "\x10" && activeWorktreeId && hasSessionPanel(activeWorktreeId)) {
       openActivePR()
       return
     }
@@ -2107,6 +2237,9 @@ async function bootstrap(
           modal = { ...modal, selectedIndex: Math.max(0, modal.selectedIndex - 1) }
         } else if (str === "d" && modal.onDelete && modal.selectedIndex < (modal.deletableCount ?? modal.options.length)) {
           modal.onDelete(modal.selectedIndex)
+        } else {
+          const action = modal.keys?.find(k => k.key === str)
+          if (action) action.run(modal.selectedIndex)
         }
         break
 
