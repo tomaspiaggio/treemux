@@ -66,7 +66,7 @@ test("create_worktree from an agent adds sidebar rows with PRs; the caller keeps
       await b.send("d")
       await b.waitFor("Remove PR from list", 5000)
       await b.send("y")
-      await b.waitFor((x) => x.screen().includes("Removed #378") && /—\s+no PR\s+└ stack 1/.test(x.screen()), 5000)
+      await b.waitFor((x) => x.screen().includes("Removed #378") && x.screen().includes("└ stack 2") && !x.screen().includes("└ stack 1"), 5000)
       await b.waitFor((x) => x.screen().includes("PRs (3)") || x.screen().includes("Session worktrees"), 5000)
       await b.send("y")
       await b.waitFor((x) => x.screen().includes("Copied ") && !x.screen().includes("Session worktrees"), 5000)

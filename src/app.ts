@@ -1270,6 +1270,12 @@ async function bootstrap(
       .map(w => ({ wt: w, isChild: w.id !== root.id }))
   }
 
+  // Panel rows: a worktree whose PR the user removed is gone from the panel
+  // (unless it has since got a new PR); worktrees that never had one stay,
+  // so `y` can still copy their path.
+  const panelMembers = (wtId: string) =>
+    sessionMembers(wtId).filter(m => prNumberFor(m.wt.id) !== null || !dismissedPr.has(m.wt.id))
+
   // Every PR a session produced.
   const sessionPrs = (wtId: string): { wt: WorktreeEntry; number: number; isChild: boolean }[] =>
     sessionMembers(wtId).flatMap(m => {
@@ -1342,7 +1348,7 @@ async function bootstrap(
 
   const SESSION_PANEL_ID = "session-prs"
   const hasSessionPanel = (wtId: string) =>
-    sessionPrs(wtId).length > 0 || sessionMembers(wtId).length > 1
+    sessionPrs(wtId).length > 0 || panelMembers(wtId).length > 1
 
   // Ctrl+P: the session panel — every worktree of the session with its PR
   // (number, live state, title). Enter opens the PR, y copies the worktree
@@ -1351,8 +1357,8 @@ async function bootstrap(
     if (!activeWorktreeId) return
     const anchorId = activeWorktreeId
     const build = (selectedIndex: number): ModalState | null => {
-      const members = sessionMembers(anchorId)
-      if (members.length === 0) return null
+      const members = panelMembers(anchorId)
+      if (members.length === 0 || !hasSessionPanel(anchorId)) return null
       const rows = members.map(m => ({ ...m, number: prNumberFor(m.wt.id) }))
       const numW = Math.max(2, ...rows.map(r => (r.number === null ? 1 : String(r.number).length + 1)))
       const options = rows.map(r => {
@@ -1413,7 +1419,7 @@ async function bootstrap(
         ],
       }
     }
-    const members = sessionMembers(anchorId)
+    const members = panelMembers(anchorId)
     const first = build(Math.max(0, members.findIndex(m => m.wt.id === anchorId)))
     if (!first) return
     enterModal()
