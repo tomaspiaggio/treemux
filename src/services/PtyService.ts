@@ -29,6 +29,16 @@ function resolveNodePtyNative(): { ptyNodePath: string; spawnHelperPath: string 
   return null
 }
 
+const KILL_GRACE_MS = 2000
+
+// Signal a PTY's whole process group, falling back to the leader alone.
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal)
+  } catch {
+    try { process.kill(pid, signal) } catch {}
+  }
+}
 
 export interface PtyHandle {
   readonly worktreeId: string
@@ -117,6 +127,7 @@ export const PtyServiceLive = Layer.effect(
             .map(([k, v]) => `${k}=${v}`)
 
           let exited = false
+          let killed = false
           const term = ptyNative.fork(
             params.command,
             params.args ?? [],
@@ -130,7 +141,9 @@ export const PtyServiceLive = Layer.effect(
             helperPath,
             (_code: number, _signal: number) => {
               exited = true
-              params.onExit?.()
+              // An explicit kill() already did the caller's cleanup; firing
+              // onExit late could release a lock a fresh session now holds.
+              if (!killed) params.onExit?.()
             },
           )
 
@@ -211,8 +224,21 @@ export const PtyServiceLive = Layer.effect(
               terminal.resize(cols, rows)
             },
             kill: () => {
+              if (killed) return
+              killed = true
               clearInterval(pollInterval)
-              try { process.kill(pid, "SIGTERM") } catch {}
+              // A bare SIGTERM to the leader isn't enough: Claude Code
+              // survives it (once we stop reading, its shutdown output
+              // blocks on a full PTY buffer), and its MCP servers etc. live
+              // on regardless. So: close the master — the kernel hangs up the
+              // session and pending writes fail — signal the whole process
+              // group (node-pty setsid()s, so pgid === pid), and SIGKILL
+              // whatever is still there after a grace period.
+              try { fs.closeSync(fd) } catch {}
+              signalGroup(pid, "SIGTERM")
+              setTimeout(() => {
+                if (!exited) signalGroup(pid, "SIGKILL")
+              }, KILL_GRACE_MS).unref?.()
               terminalReplies.dispose()
               terminal.dispose()
               handles.delete(params.worktreeId)
